@@ -1,6 +1,6 @@
 // Synthetic run folders in a temporary directory. Nothing here starts a process.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -152,6 +152,71 @@ test("an unfinished run needs --partial and says so first", (t) => {
   assert.ok(!existsSync(options.target));
   publishRun({ ...options, partial: true });
   assert.match(readFileSync(path.join(options.target, "night.log"), "utf8"), /^PARTIAL/);
+});
+
+const HALF = '{"type":"cut-off-marker';
+
+// Every published .jsonl line parses, and SHA256SUMS fits every file.
+function assertWhole(options) {
+  for (const name of listed(options.target).filter((n) => n.endsWith(".jsonl"))) {
+    const text = published(options, name);
+    assert.ok(text === "" || text.endsWith("\n"), name);
+    for (const row of text.split("\n").slice(0, -1)) assert.doesNotThrow(() => JSON.parse(row), name);
+  }
+  for (const name of listed(options.target).filter((n) => n !== "SHA256SUMS")) {
+    assert.ok(published(options, "SHA256SUMS").includes(`${sha256(published(options, name))}  ${name}\n`), name);
+  }
+}
+
+test("leaves a half last line of an unfinished crew ledger out and says so", (t) => {
+  const options = crewSetup(t, { stopped: false });
+  const complete = readFileSync(options.ledger, "utf8");
+  appendFileSync(options.ledger, HALF);
+  const before = readFileSync(options.ledger);
+  publishRun({ ...options, partial: true });
+  assertWhole(options);
+  assert.equal(published(options, "repairs-ledger.jsonl"), complete);
+  const [first] = published(options, "night.log").split("\n");
+  assert.equal(first, "PARTIAL: this run has no final crew.stopped record; a half-written last line was left out of repairs-ledger.jsonl");
+  assert.doesNotMatch(published(options, "night.log"), /cut-off-marker/);
+  assert.deepEqual(readFileSync(options.ledger), before);
+});
+
+test("leaves a half last line of an unfinished chained night journal out and says so", (t) => {
+  const options = setup(t, { stopped: false });
+  writeFileSync(path.join(options.runDir, "identity.json"), JSON.stringify({ runId: "run-1", config: { durationMs: 60_000, maxJobs: 0 }, chained: true }));
+  for (const name of ["journal.jsonl", "receipts.jsonl"]) rmSync(path.join(options.runDir, "state", name));
+  const records = openRecords(options.runDir, { chained: true });
+  records.record({ type: "job.start", jobId: "job-00000" });
+  records.receipt({ type: "start", segment: 1, elapsedMs: 0 });
+  const journal = path.join(options.runDir, "state/journal.jsonl");
+  const complete = readFileSync(journal, "utf8");
+  appendFileSync(journal, HALF);
+  const before = readFileSync(journal);
+  publishRun({ ...options, partial: true });
+  assertWhole(options);
+  assert.equal(published(options, "journal.jsonl"), complete);
+  assert.ok(published(options, "HEADS").includes(`${JSON.parse(complete.trim()).hash}  journal.jsonl\n`));
+  const [first] = published(options, "night.log").split("\n");
+  assert.equal(first, "PARTIAL: this run has no final stop receipt; a half-written last line was left out of journal.jsonl");
+  assert.doesNotMatch(published(options, "night.log"), /cut-off-marker/);
+  assert.deepEqual(readFileSync(journal), before);
+});
+
+test("refuses a finished run with a half line, naming the file", (t) => {
+  const night = setup(t);
+  const crew = crewSetup(t);
+  const cases = [
+    [night, path.join(night.runDir, "state/journal.jsonl"), "journal.jsonl"],
+    [crew, crew.ledger, "repairs-ledger.jsonl"],
+  ];
+  for (const [options, file, name] of cases) {
+    appendFileSync(file, HALF);
+    for (const partial of [false, true]) {
+      assert.throws(() => publishRun({ ...options, partial }), { message: `REFUSED: ${name} ends in a half-written line` });
+    }
+    assert.ok(!existsSync(options.target), name);
+  }
 });
 
 test("refuses private text, naming the file and the kind but not the text", (t) => {

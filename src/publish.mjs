@@ -40,11 +40,26 @@ function sources(runDir, crewOnly) {
   ];
 }
 
+// A crash while appending leaves a half last line. Only an unfinished run may have one, and it is left out.
+function wholeLines(name, text, stopped) {
+  const length = name.endsWith(".jsonl") ? text.lastIndexOf("\n") + 1 : text.length;
+  if (length === text.length) return { name, text };
+  if (stopped) throw new Error(`REFUSED: ${name} ends in a half-written line`);
+  return { name, text: text.slice(0, length), cut: true };
+}
+
 /** A stopped run must be complete; an unfinished one gives what it has. */
 function collect(listed, stopped) {
   const missing = listed.find(([, file]) => !existsSync(file));
   if (stopped && missing) throw new Error(`REFUSED: ${missing[0]} is missing`);
-  return listed.filter(([, file]) => existsSync(file)).map(([name, file]) => ({ name, text: readFileSync(file, "utf8") }));
+  return listed.filter(([, file]) => existsSync(file)).map(([name, file]) => wholeLines(name, readFileSync(file, "utf8"), stopped));
+}
+
+/** The first line of an unfinished run's log; it names the files that were cut, never what was cut off. */
+function partialLine(files, end) {
+  const cut = files.filter((file) => file.cut).map((file) => file.name);
+  const note = cut.length > 0 ? `; a half-written last line was left out of ${cut.join(", ")}` : "";
+  return `PARTIAL: this run has no ${end}${note}\n`;
 }
 
 const CHAINED = new Set(["journal.jsonl", "receipts.jsonl"]);
@@ -103,8 +118,9 @@ export function publishRun({ runDir, target, partial = false, home = os.homedir(
   const end = crewOnly ? CREW_END : NIGHT_END;
   if (!stopped && !partial) throw new Error(`REFUSED: the run has no ${end}; add --partial to publish it anyway`);
   writeNightLog(runDir);
-  const mark = (file) => (!stopped && file.name === "night.log" ? { ...file, text: `PARTIAL: this run has no ${end}\n${file.text}` } : file);
-  const files = collect(sources(runDir, crewOnly), stopped).map(mark);
+  const collected = collect(sources(runDir, crewOnly), stopped);
+  const mark = (file) => (!stopped && file.name === "night.log" ? { ...file, text: `${partialLine(collected, end)}${file.text}` } : file);
+  const files = collected.map(mark);
   for (const file of files) scan(file, home);
   const chained = crewOnly ? CREW_CHAINED : loadIdentity(runDir).chained === true && CHAINED;
   const all = chained ? [...files, headsFile(files, chained)] : files;
