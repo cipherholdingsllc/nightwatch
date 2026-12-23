@@ -103,7 +103,7 @@ function parseTap(input) {
     const body = line.trim();
     const subtest = /^# Subtest: (.*)$/.exec(body);
     const plan = /^1\.\.(\d+)$/.exec(body);
-    const result = /^(not ok|ok)\b(?:\s+\d+)?(?:\s+-)?\s*(.*)$/.exec(body);
+    const result = /^(not ok|ok)\b(?:\s+\d+)?(?:\s+-)?\s*((?:\S.*)?)$/.exec(body);
     i += 1;
     if (subtest) {
       names[indent] = subtest[1];
