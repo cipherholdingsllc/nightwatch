@@ -113,8 +113,8 @@ function parseTap(input) {
     } else if (plan) {
       level(indent).plan = Number(plan[1]);
     } else if (result) {
-      const directive = /\s+#\s*(SKIP|TODO)\b.*$/i.exec(result[2]);
-      const name = result[2].replace(/\s+#\s*(SKIP|TODO)\b.*$/i, "");
+      const directive = /(?<=\s)#\s*(SKIP|TODO)\b.*$/i.exec(result[2]);
+      const name = directive ? result[2].slice(0, directive.index).trimEnd() : result[2];
       level(indent).results += 1;
       const diagnostics = readDiagnostics(lines, i, problems);
       i = diagnostics.next;
