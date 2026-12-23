@@ -1,0 +1,21 @@
+{
+  "dependencies": {
+    "@future-agi/omega-core": "1.9.0",
+    "@future-agi/omega-memory": "1.9.0",
+    "@future-agi/omega-sdk": "1.9.0"
+  },
+  "private": true,
+  "name": "nightwatch",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "bin": { "nightwatch": "src/cli.mjs" },
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/unit/*.test.mjs test/integration/*.test.mjs",
+    "smoke": "node src/smoke.mjs",
+    "recovery": "node src/recovery.mjs",
+    "night": "node src/cli.mjs night",
+    "report": "node src/cli.mjs report",
+    "repro": "node src/cli.mjs repro",
+    "summarize": "node src/cli.mjs summarize"
+  }
+}
