@@ -59,6 +59,23 @@ describe("pull requests", () => {
     assert.deepEqual(await fake([fork, pull]).github.findPull("crew/x"), shape);
   });
 
+  it("counts only open nightwatch/ branches of this repository into the base", async () => {
+    const from = (ref, full_name = "org/repo") => ({ ...pull, head: { ref, sha: commit, repo: { full_name } } });
+    const ours = from("nightwatch/r001");
+    const others = [from("nightwatch/x", "someone/repo"), from("crew/x"), { ...ours, base: { ref: "dev" } }, { ...ours, state: "closed" }, { ...ours, head: { ...ours.head, repo: null } }];
+    const { github, calls } = fake([ours, from("nightwatch/r002", "Org/Repo"), ...others]);
+    assert.equal(await github.openPullCount(), 2);
+    assert.equal(calls[0].args[1], "repos/org/repo/pulls?state=open&base=main&per_page=100");
+  });
+
+  it("does not count a full page or a strange answer", async () => {
+    assert.equal(await fake(Array(99).fill(pull)).github.openPullCount(), 0);
+    await assert.rejects(fake(Array(100).fill(pull)).github.openPullCount(), /GitHub: too many/);
+    for (const answer of ["not json", {}, [null], [{}], [{ ...pull, head: { ref: "nightwatch/x" } }]]) {
+      await assert.rejects(fake(answer).github.openPullCount(), /GitHub/);
+    }
+  });
+
   it("sends a new pull request through stdin", async () => {
     const { github, calls } = fake(pull);
     assert.deepEqual(await github.openPull({ branch: "crew/x", title: "t", body: "$(rm -rf /)" }), shape);
@@ -73,6 +90,6 @@ describe("pull requests", () => {
   });
 
   it("has no operation beyond reading and opening", () => {
-    assert.deepEqual(Object.keys(fake().github).sort((a, b) => a.localeCompare(b)), ["baseCommit", "findPull", "gate", "openPull"]);
+    assert.deepEqual(Object.keys(fake().github).sort((a, b) => a.localeCompare(b)), ["baseCommit", "findPull", "gate", "openPull", "openPullCount"]);
   });
 });

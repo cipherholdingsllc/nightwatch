@@ -21,6 +21,7 @@ const ABSOLUTE_PATH = /(^|[\s'"(=:])\/[^\s'"()]+/g;
 const HANDOFF = /HANDOFF:([\w-]+):([0-9a-f]{64})/g;
 const POLICY_ID = "nightwatch:crew-policy";
 const MAX_HELD_IN_A_ROW = 3;
+const MIN_PULL_WAIT_MS = 60_000;
 const ATTEMPT_SUFFIX = /^-r\d+-a\d+$/;
 const DECIDED = new Set(["passed", "failed"]);
 const CHECK_RESULTS = new Set(["passed", "failed", "unknown"]);
@@ -297,7 +298,7 @@ function pullText(ctx, repairId, commit) {
     `What was wrong: ${publicText(ctx, issue.rule)} at ${publicText(ctx, place)}: ${publicText(ctx, issue.message)}`,
     `What changed: ${files} (${fix?.added} lines added, ${fix?.removed} removed).`,
     `What was checked: the tests passed; ${exam}.`,
-    "SonarQube has not judged this commit yet when this text was written. A person merges.",
+    "SonarQube has not judged this commit yet when this text was written. The crew never merges.",
     "",
     `Repair: ${repairId}`,
     `Commit: ${commit}`,
@@ -567,10 +568,13 @@ async function lookForIssue(ctx) {
   }
 }
 
-async function noteScan(ctx, scan) {
-  const last = readLedger(ctx.ledger).findLast((r) => r.type === "scan.finished");
-  const same = last && Object.entries(scan).every(([key, value]) => last[key] === value);
-  if (!same) await record(ctx, { type: "scan.finished", ...scan });
+const IDLE_NOTES = new Set(["scan.finished", "crew.waiting"]);
+
+/** Records why the crew is idle, unless the newest such note already says exactly that. */
+async function noteIdle(ctx, type, fields) {
+  const last = readLedger(ctx.ledger).findLast((r) => IDLE_NOTES.has(r.type));
+  const same = last?.type === type && Object.entries(fields).every(([key, value]) => last[key] === value);
+  if (!same) await record(ctx, { type, ...fields });
 }
 
 function candidateOf(ctx, { chosen, base }) {
@@ -579,21 +583,49 @@ function candidateOf(ctx, { chosen, base }) {
   return { repairId, candidate: { issue: chosen, base, issueDigest: sha256(JSON.stringify(chosen)) } };
 }
 
+/** An idle wait, cut to the deadline. An abort ends it early. */
+async function idle(ctx, ms) {
+  const left = ctx.untilMs === undefined ? ms : Math.max(0, ctx.untilMs - ctx.now());
+  await ctx.sleep(Math.min(ms, left), ctx.signal);
+}
+
+/** Why no pull request may be added now, and when to look again; nothing when there is room. */
+async function pullBlock(ctx) {
+  const { maxOpenPulls, gatePollMs, scanEveryMs } = ctx.config.limits;
+  try {
+    const open = await ctx.github.openPullCount();
+    if (!Number.isInteger(open) || open < 0) throw new Error("the open pull requests could not be counted");
+    if (open < maxOpenPulls) return undefined;
+    return { reason: `waiting: ${open} pull requests are open`, ms: Math.max(gatePollMs, MIN_PULL_WAIT_MS) };
+  } catch (error) {
+    rethrowFatal(error);
+    // Without the count no pull request may be opened.
+    return { reason: safe(ctx, `waiting: open pull requests cannot be counted: ${error.message}`), ms: scanEveryMs };
+  }
+}
+
+/** Records why there is nothing to do, then waits. */
+async function waitAfter(ctx, type, fields, ms) {
+  await noteIdle(ctx, type, fields);
+  await idle(ctx, ms);
+  return {};
+}
+
 /** The next repair to work on, or why there is none. */
 async function nextRepair(ctx) {
   const records = readLedger(ctx.ledger);
   const all = summaries(records);
   const open = all.find((repair) => repair.phase !== "closed");
   if (open) return { repairId: open.repairId };
-  const { maxRepairs, maxOpenPulls, scanEveryMs } = ctx.config.limits;
+  const { maxRepairs, scanEveryMs } = ctx.config.limits;
   if (all.length >= maxRepairs) return { done: "the repair limit is reached" };
-  if (all.filter((repair) => repair.outcome === "ready").length >= maxOpenPulls) return { done: "waiting for a person to merge" };
+  const blocked = await pullBlock(ctx);
+  ensureNotAborted(ctx);
+  if (blocked) return waitAfter(ctx, "crew.waiting", { reason: blocked.reason }, blocked.ms);
   const found = await lookForIssue(ctx);
   ensureNotAborted(ctx);
   if (found.chosen) return candidateOf(ctx, found);
-  await noteScan(ctx, found.scan);
-  await ctx.sleep(scanEveryMs, ctx.signal);
-  return {};
+  return waitAfter(ctx, "scan.finished", found.scan, scanEveryMs);
 }
 
 async function work(ctx) {

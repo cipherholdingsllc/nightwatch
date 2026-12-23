@@ -41,6 +41,7 @@ function makeWorld(t, options = {}) {
     checked: new Set(),
     remote: new Map(),
     pulls: new Map(),
+    openPulls: 0,
     effects: [],
     violations: [],
     points: 0,
@@ -132,6 +133,10 @@ function fakeGitHub(world) {
     async findPull(branch) {
       return world.pulls.has(branch) ? shape(branch) : undefined;
     },
+    // What GitHub counts: a number, or a function for counts that change or fail.
+    async openPullCount() {
+      return typeof world.openPulls === "function" ? world.openPulls() : world.openPulls;
+    },
     async openPull({ branch, title, body }) {
       forbid(world, "pull request", (r) => r.type === "pull.opened");
       if (world.pulls.has(branch)) world.violations.push("second pull request");
@@ -202,7 +207,7 @@ test("happy path ends ready with one pull request", async (t) => {
   assert.equal(count(world, "openPull"), 1);
   const [pull] = world.pulls.values();
   assert.equal(pull.title, "NightWatch: javascript:S1 in src/a.mjs");
-  assert.match(pull.body, /A person merges\./);
+  assert.match(pull.body, /The crew never merges\./);
   assert.ok(!JSON.stringify([pull, readLedger(world.file)]).includes(world.runsRoot));
 });
 
@@ -253,6 +258,102 @@ test("with nothing safe the scan is recorded once", async (t) => {
   assert.equal(status, "time is up");
   assert.equal(ofType(world, "scan.finished").length, 1);
   assert.equal(ofType(world, "crew.stopped").length, 1);
+});
+
+const withLimits = (limits) => ({ ...CONFIG, limits: { ...CONFIG.limits, ...limits } });
+
+/** Dependencies whose every wait is noted, with the number of picks made before it. */
+function timed(world, waits) {
+  const deps = depsFor(world);
+  const { sleep } = deps;
+  deps.sleep = (ms) => {
+    waits.push({ ms, picked: ofType(world, "repair.picked").length });
+    return sleep(ms);
+  };
+  return deps;
+}
+
+/** A count that gives each answer in turn and then repeats the last; an Error is thrown. */
+function counts(...answers) {
+  return () => {
+    const answer = answers.length > 1 ? answers.shift() : answers[0];
+    if (answer instanceof Error) throw answer;
+    return answer;
+  };
+}
+
+test("ready repairs whose pull requests are closed do not stop the crew", async (t) => {
+  const world = makeWorld(t);
+  const config = withLimits({ maxRepairs: 3, maxOpenPulls: 1 });
+  world.issues = [ISSUE, { ...ISSUE, key: "K2" }, { ...ISSUE, key: "K3" }];
+  // Every repair is ready, and its pull request is closed again before the next look.
+  const deps = depsFor(world);
+  deps.createGitHub = () => ({ ...fakeGitHub(world)(), findPull: async () => undefined, openPull: async ({ branch }) => ({ number: 7, url: "https://github.com/owner/name/pull/7", commit: world.remote.get(branch) }) });
+  const { repairs, status } = await run(world, { config, deps });
+  assert.deepEqual(repairs.map((r) => r.outcome), ["ready", "ready", "ready"]);
+  assert.equal(status, "the repair limit is reached");
+});
+
+test("at the limit the crew waits, records it once and goes on when the count drops", async (t) => {
+  const world = makeWorld(t, { openPulls: counts(2, 2, 2, 1) });
+  const waits = [];
+  const { repairs } = await run(world, { deps: timed(world, waits) });
+  assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+  assert.deepEqual(waits.slice(0, 3), Array(3).fill({ ms: 60_000, picked: 0 }));
+  assert.deepEqual(ofType(world, "crew.waiting").map((r) => r.reason), ["waiting: 2 pull requests are open"]);
+  assert.deepEqual(chainProblems(readLedger(world.file)), []);
+});
+
+test("a poll longer than a minute sets the wait at the limit", async (t) => {
+  const world = makeWorld(t, { openPulls: counts(2, 0) });
+  const waits = [];
+  await run(world, { config: withLimits({ gatePollMs: 90_000 }), deps: timed(world, waits) });
+  assert.equal(waits[0].ms, 90_000);
+});
+
+test("a rejected repair whose pull request is open counts", async (t) => {
+  const world = makeWorld(t, { verdicts: ["failed", "failed"], issues: [ISSUE, { ...ISSUE, key: "K2" }] });
+  world.openPulls = () => world.pulls.size;
+  const { repairs, status } = await run(world, { config: withLimits({ maxRepairs: 2, maxOpenPulls: 1 }), untilMs: world.clock + 200_000 });
+  assert.deepEqual(repairs.map((r) => r.outcome), ["rejected"]);
+  assert.equal(status, "time is up");
+});
+
+test("without a count nothing is picked until it can be read again", async (t) => {
+  const world = makeWorld(t, { openPulls: counts(new Error("GitHub: down"), new Error("GitHub: down"), undefined, 0) });
+  const waits = [];
+  const { repairs } = await run(world, { deps: timed(world, waits) });
+  assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+  assert.deepEqual(waits.slice(0, 3), Array(3).fill({ ms: CONFIG.limits.scanEveryMs, picked: 0 }));
+  const reasons = ofType(world, "crew.waiting").map((r) => r.reason);
+  assert.equal(reasons.length, 2);
+  assert.match(reasons[0], /cannot be counted: GitHub: down/);
+});
+
+test("a fatal error from the count is not swallowed", async (t) => {
+  const world = makeWorld(t, { openPulls: counts(new CrashError("fatal count")) });
+  await assert.rejects(run(world), CrashError);
+});
+
+test("idle waits end at the deadline", async (t) => {
+  for (const openPulls of [0, 2]) {
+    const world = makeWorld(t, { openPulls, issues: [] });
+    const waits = [];
+    const config = withLimits({ scanEveryMs: 3_600_000 });
+    const { status } = await run(world, { config, deps: timed(world, waits), untilMs: world.clock + 50 });
+    assert.equal(status, "time is up");
+    assert.deepEqual(waits.map((w) => w.ms), [50]);
+  }
+});
+
+test("an abort ends the wait at the limit", async (t) => {
+  const controller = new AbortController();
+  const world = makeWorld(t, { openPulls: 2 });
+  const deps = depsFor(world);
+  deps.sleep = async () => controller.abort();
+  const { status, repairs } = await run(world, { deps, signal: controller.signal });
+  assert.equal(status, "stopped by signal");
+  assert.deepEqual(repairs, []);
 });
 
 test("an abort leaves the attempt open and a restart repeats it", async (t) => {
