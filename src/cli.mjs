@@ -59,8 +59,9 @@ async function main() {
     const options = { sonarFile, revision: values.revision };
     const text = buildReport(runDirectory(runId), options);
     writeReport(runDirectory(runId), options, text);
-    // The whole report is printed, so redact's usual length limit is lifted.
-    console.log(redact(text, { limit: Infinity }));
+    // The command's output, not a log message, so redact's usual length limit is lifted. The process
+    // ends by itself, so a pipe gets all of it.
+    process.stdout.write(`${redact(text, { limit: Infinity })}\n`);
     if (assessRun(runDirectory(runId)).quality !== "CLEAN") process.exitCode = 1;
   } else if (command === "repro" && positionals[0]) {
     const spec = JSON.parse(positionals[0]);

@@ -5,7 +5,7 @@ import path from "node:path";
 import { chainProblems, headOf, readLedger } from "./ledger.mjs";
 import { openRepairs, setAsideRepairs, shiftSummary } from "./nightlog.mjs";
 import { chainSummaries } from "./run-chain.mjs";
-import { ledgerPath } from "./run-files.mjs";
+import { isRunId, ledgerPath } from "./run-files.mjs";
 import { eventsFile, identityDigest, identityProblems, loadIdentity, observedMs, receiptsFile, verifyRun, journalFile } from "./runner.mjs";
 import { sonarStatus } from "./sonar.mjs";
 import { readLines, root, treeHash, writeAtomic } from "./state.mjs";
@@ -330,14 +330,22 @@ function waitingLines(crew) {
   return pulls.length > 0 ? [`Pull requests waiting for a person: ${pulls.join(", ")}. Review each, then merge or close it.`] : [];
 }
 
+/** The header prints these two values from identity.json as they are, so their form is checked. */
+function checkPrinted({ runId, tree }, expected) {
+  if (typeof runId !== "string" || !isRunId(runId)) throw new Error("HOLD: identity.json has an invalid run ID");
+  if (typeof tree !== "string" || tree.length !== expected.length || !/^[0-9a-f]+$/.test(tree)) throw new Error("HOLD: identity.json has an invalid tree digest");
+}
+
 export function buildReport(runDir, { sonarFile, revision } = {}) {
+  const digest = treeHash();
+  checkPrinted(loadIdentity(runDir) ?? {}, digest);
   const assessed = assessRun(runDir);
   const { identity, receipts, jobs, crew, status, quality } = assessed;
   const proven = jobs.filter((j) => j.proof === "PROVEN");
   const unresolved = jobs.filter((j) => j.proof !== "PROVEN");
   const stop = receipts.findLast((r) => r.type === "stop");
   const lastStop = receipts.at(-1) === stop ? stop : undefined;
-  const current = treeHash() === identity.tree;
+  const current = digest === identity.tree;
   const all = groupVerdicts(proven);
   const findings = all.filter((g) => !g.control);
   const controls = all.filter((g) => g.control);
