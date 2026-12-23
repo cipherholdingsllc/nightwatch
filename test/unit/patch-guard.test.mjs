@@ -6,7 +6,10 @@ const editable = ["src/"];
 const status = (code, ...files) => files.map((file) => `${code} ${file}\0`).join("");
 const header = (file, ...extra) => [`diff --git a/${file} b/${file}`, ...extra].join("\n");
 const hunk = (...lines) => ["@@ -1 +1 @@", ...lines].join("\n");
-const change = (file, ...lines) => `${header(file, "index 1111111..2222222 100644", `--- a/${file}`, `+++ b/${file}`)}\n${hunk(...lines)}\n`;
+const change = (file, ...lines) => {
+  const meta = ["index 1111111..2222222 100644", `--- a/${file}`, `+++ b/${file}`];
+  return `${header(file, ...meta)}\n${hunk(...lines)}\n`;
+};
 const modified = (...lines) => ({ status: status(" M", "src/a.mjs"), diff: change("src/a.mjs", ...lines) });
 const added = (line) => modified("-old", `+${line}`);
 const headerOnly = (code, ...extra) => ({ status: status(code, "src/a.mjs"), diff: `${header("src/a.mjs", ...extra)}\n` });
@@ -56,7 +59,9 @@ describe("inspectPatch", () => {
 
   it("accepts a new file with local and node: imports", () => {
     const file = "src/b.mjs";
-    const diff = `${header(file, "new file mode 100644", "index 0000000..2222222", "--- /dev/null", `+++ b/${file}`)}\n${hunk('+import path from "node:path";', '+import { a } from "./a.mjs";')}\n`;
+    const meta = ["new file mode 100644", "index 0000000..2222222", "--- /dev/null", `+++ b/${file}`];
+    const body = hunk('+import path from "node:path";', '+import { a } from "./a.mjs";');
+    const diff = `${header(file, ...meta)}\n${body}\n`;
     const result = inspectPatch({ status: status(" A", file), diff, editable });
     assert.deepEqual(result.reasons, []);
     assert.equal(result.added, 2);

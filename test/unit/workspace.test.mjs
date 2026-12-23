@@ -9,7 +9,9 @@ import { createWorkspace } from "../../src/workspace.mjs";
 const made = [];
 after(() => made.forEach((directory) => rmSync(directory, { recursive: true, force: true })));
 
-const GIT = "git";
+// A fixed path keeps another "git" on PATH from being run; the plain name is the last resort.
+const FIXED_GITS = ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"];
+const GIT = FIXED_GITS.find((file) => existsSync(file)) ?? "git";
 const git = (cwd, ...args) => execFileSync(GIT, ["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const node = (code) => [process.execPath, "-e", code];
 const BRANCH = "nightwatch/repair-one";

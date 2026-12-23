@@ -9,7 +9,7 @@ import { caseSpec, seedFrom, TIMEZONES } from "./campaign.mjs";
 import { completedList, eventLetter, historyProblem, splitPasses } from "./history.mjs";
 import { assessRun, writeReport } from "./report.mjs";
 import { openRecords } from "./run-chain.mjs";
-import { eventsFile, journalFile, loadIdentity, observedMs, receiptsFile, runDirectory } from "./run-files.mjs";
+import { eventsFile, journalFile, loadIdentity, observedMs, runDirectory } from "./run-files.mjs";
 import { acquireLock, isAlive, readLines, readSealed, root, treeHash, writeAtomic } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 

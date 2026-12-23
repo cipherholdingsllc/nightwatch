@@ -84,10 +84,13 @@ export function isEditable(file, editable) {
   return editable.some((prefix) => file === prefix || file.startsWith(prefix.endsWith("/") ? prefix : `${prefix}/`));
 }
 
+// null means no estimate and is allowed; any other value must compare as small enough.
+const withinEffort = (minutes, limit) => minutes === null || minutes <= limit;
+
 function refusal(issue, { editable, skip, maxEffortMinutes }) {
   if (!REPAIRABLE.has(issue.type)) return "type is left for a person";
   if (!isEditable(issue.file, editable)) return "file is outside the editable paths";
-  if (issue.effortMinutes !== null && !(issue.effortMinutes <= maxEffortMinutes)) return "effort is over the limit";
+  if (!withinEffort(issue.effortMinutes, maxEffortMinutes)) return "effort is over the limit";
   if (skip.has(issue.key)) return "key is on the skip list";
   return undefined;
 }

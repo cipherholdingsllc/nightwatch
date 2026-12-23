@@ -53,6 +53,16 @@ describe("pickSafe", () => {
     assert.equal(pickSafe(issues, { editable }).chosen.key, "first");
     assert.equal(pickSafe(issues.toReversed(), { editable }).chosen.key, "first");
   });
+
+  it("counts an effort that is not a number as over the limit, but allows null", () => {
+    const [issue] = parseIssues({ issues: [raw("k")] });
+    for (const effortMinutes of [undefined, Number.NaN]) {
+      const { chosen, passedOver } = pickSafe([{ ...issue, effortMinutes }], { editable });
+      assert.equal(chosen, undefined, String(effortMinutes));
+      assert.deepEqual(passedOver, [{ key: "k", reason: "effort is over the limit" }]);
+    }
+    assert.equal(pickSafe([{ ...issue, effortMinutes: null }], { editable }).chosen.key, "k");
+  });
 });
 
 describe("fetching", () => {
@@ -88,7 +98,10 @@ describe("fetching", () => {
       seen.push(options);
       return new Response("{}");
     };
-    for (const url of ["http://sonarcloud.io/api", "https://example.com/api", "https://sonarcloud.io:8443/api"]) {
+    // Derived from the good address, so that only the protocol differs.
+    const plain = new URL("https://sonarcloud.io/api");
+    plain.protocol = "http:";
+    for (const url of [plain.href, "https://example.com/api", "https://sonarcloud.io:8443/api"]) {
       await assert.rejects(fetchSonarJson(url, { fetchImpl }), /refusing/);
     }
     await fetchSonarJson("https://sonarcloud.io/api", { fetchImpl, token: "" });

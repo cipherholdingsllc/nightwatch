@@ -11,7 +11,12 @@ const COMMIT = "b".repeat(40);
 const CONFIG = { repository: "owner/name", baseBranch: "main" };
 const SOURCE = fileURLToPath(new URL("../../src", import.meta.url));
 const MERGE_COMMAND = /["'`]pr["'`]\s*,\s*["'`]merge["'`]|\bpr merge\b|\/merge["'`?]|mergePullRequest|enablePullRequestAutoMerge/;
-const IMPORTS_MERGE = /(?:from|import)\s*\(?\s*["'`][^"'`\n]*\/merge\.mjs/;
+
+// Plain string work, so that no input can make the search take super-linear time.
+const quotedParts = (line) => line.split(/["'`]/).slice(1, -1);
+const refersToMerge = (line) => quotedParts(line).some((part) => part.endsWith("/merge.mjs"));
+const isImport = (line) => line.includes("import") || line.includes("from");
+const importsMerge = (text) => text.split("\n").some((line) => isImport(line) && refersToMerge(line));
 
 function readyLedger(t) {
   const directory = mkdtempSync(path.join(os.tmpdir(), "merge-test-"));
@@ -86,7 +91,7 @@ test("a missing ledger refuses to merge", async () => {
 
 test("only merge.mjs can merge and nothing imports it", () => {
   const files = readdirSync(SOURCE, { recursive: true }).filter((name) => name.endsWith(".mjs"));
-  const holding = (pattern) => files.filter((name) => pattern.test(readFileSync(path.join(SOURCE, name), "utf8")));
-  assert.deepEqual(holding(MERGE_COMMAND), ["merge.mjs"]);
-  assert.deepEqual(holding(IMPORTS_MERGE), []);
+  const holding = (matches) => files.filter((name) => matches(readFileSync(path.join(SOURCE, name), "utf8")));
+  assert.deepEqual(holding((text) => MERGE_COMMAND.test(text)), ["merge.mjs"]);
+  assert.deepEqual(holding(importsMerge), []);
 });

@@ -711,7 +711,9 @@ function traceCommand(runId, repairId) {
 function minutesFrom([flag, value]) {
   if (flag === undefined) return undefined;
   const minutes = Number(value);
-  if (flag !== "--minutes" || !(minutes > 0)) throw new Error("usage: --minutes needs a positive number");
+  // Stated as what is accepted, so that NaN is refused too.
+  const usable = Number.isFinite(minutes) && minutes > 0;
+  if (flag !== "--minutes" || !usable) throw new Error("usage: --minutes needs a positive number");
   return Date.now() + minutes * 60_000;
 }
 
