@@ -1,4 +1,7 @@
 node_modules/
 # Run state, checkpoints, the per-run store key and reports all stay local.
-runs/
+# Only what "npm run publish-log" copied and scanned may be committed.
+runs/*
+!runs/published/
 *.log
+!runs/published/**/*.log

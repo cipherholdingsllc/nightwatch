@@ -1,5 +1,5 @@
 // The log a person reads in the morning: a pure projection of records on disk. No record, no line.
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
@@ -7,7 +7,7 @@ import { JOB_ID, paths } from "./agents.mjs";
 import { chainProblems, readLedger } from "./ledger.mjs";
 import { redact } from "./process.mjs";
 import { MAX_ROUNDS } from "./repair-model.mjs";
-import { journalFile, loadIdentity, observedMs, receiptsFile, runDirectory } from "./runner.mjs";
+import { journalFile, ledgerPath, loadIdentity, observedMs, receiptsFile, runDirectory } from "./run-files.mjs";
 import { readLines, readSealed, root, writeAtomic } from "./state.mjs";
 
 const MAX_TEXT = 110;
@@ -334,6 +334,19 @@ function repairSummary(ledger) {
   return { repairs, issuesFixed: ready.map(fixedIssue) };
 }
 
+/** Closed repairs that are not ready, with why; a "ready" without its evidence counts as held. */
+export function setAsideRepairs(ledger) {
+  const closed = replayLedger(ledger).filter((r) => r.outcome !== undefined && !(r.outcome === "ready" && isReady(r)));
+  return closed.map(({ repairId, outcome }) => {
+    const record = ledger.findLast((r) => r.type === "repair.closed" && r.repairId === repairId);
+    if (outcome === "ready") return { repairId, outcome: "held", reason: "called ready without complete evidence" };
+    return { repairId, outcome, reason: record?.reason ?? "no reason recorded" };
+  });
+}
+
+/** Repairs that were picked and have not been closed. */
+export const openRepairs = (ledger) => replayLedger(ledger).filter((r) => r.outcome === undefined).length;
+
 function tirionSummary(ledger) {
   const runs = new Map();
   for (const r of ledger) {
@@ -401,18 +414,32 @@ function sealedJob(runDir, journal, done) {
   return [{ jobId: done.jobId, at: done.at, kind: result.task?.kind, outcome: triage.outcome, cases, verdicts: triage.verdicts }];
 }
 
+/** `known` keeps the numbers of jobs already read: a finished job never changes. */
+function jobNumbers(runDir, journal, done, known) {
+  const cached = known.get(done.jobId);
+  if (cached) return cached;
+  const read = sealedJob(runDir, journal, done);
+  if (read.length > 0) known.set(done.jobId, read);
+  return read;
+}
+
 /** Reads only: a torn last line is ignored and nothing is repaired. */
-function readRecords(runDir) {
+function readRecords(runDir, known) {
   const journal = readLines(journalFile(runDir));
-  const ledger = readLedger(path.join(runDir, "repairs/ledger.jsonl"));
+  const ledger = readLedger(ledgerPath(runDir));
   if (chainProblems(ledger).length > 0) throw new Error("HOLD: ledger chain is broken");
   const identity = existsSync(path.join(runDir, "identity.json")) ? loadIdentity(runDir) : { runId: path.basename(runDir) };
-  const jobs = [...firstDone(journal).values()].flatMap((done) => sealedJob(runDir, journal, done));
+  const jobs = [...firstDone(journal).values()].flatMap((done) => jobNumbers(runDir, journal, done, known));
   return { journal, receipts: readLines(receiptsFile(runDir)), ledger, identity, jobs };
 }
 
-function refresh(runDir) {
-  const lines = storyLines(readRecords(runDir));
+const sizeOf = (file) => statSync(file, { throwIfNoEntry: false })?.size ?? -1;
+
+// The records are append-only, so an unchanged size means nothing new.
+const recordSizes = (runDir) => [journalFile(runDir), receiptsFile(runDir), ledgerPath(runDir)].map(sizeOf).join(":");
+
+function refresh(runDir, known = new Map()) {
+  const lines = storyLines(readRecords(runDir, known));
   const file = path.join(runDir, "night.log");
   writeAtomic(file, renderLog(lines));
   return { lines, file };
@@ -430,11 +457,17 @@ export function storyPrinter(runDir, { write = console.log, colour = false, now 
   const printed = new Set();
   let date = "";
   let headed = false;
+  const known = new Map();
+  let seen = "";
   return ({ final = false } = {}) => {
-    const { lines } = refresh(runDir);
+    const open = final ? "" : hourKey(now());
+    // The hour belongs to the stamp: a finished hour is printed although no record was added.
+    const stamp = `${recordSizes(runDir)}|${open}`;
+    if (stamp === seen) return;
+    const { lines } = refresh(runDir, known);
+    seen = stamp;
     if (!headed) header(lines.runId).forEach((text) => write(text));
     headed = true;
-    const open = final ? "" : hourKey(now());
     const key = (entry) => `${entry.at} ${entry.agent} ${entry.text}`;
     const fresh = lines.filter((entry) => !printed.has(key(entry)) && !(entry.agent === "scout" && hourKey(entry.at) === open));
     fresh.forEach((entry) => printed.add(key(entry)));

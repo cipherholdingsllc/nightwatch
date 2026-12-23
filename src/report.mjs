@@ -2,6 +2,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { chainProblems, readLedger } from "./ledger.mjs";
+import { openRepairs, setAsideRepairs, shiftSummary } from "./nightlog.mjs";
+import { ledgerPath } from "./run-files.mjs";
 import { eventsFile, identityDigest, identityProblems, loadIdentity, observedMs, receiptsFile, verifyRun, journalFile } from "./runner.mjs";
 import { sonarStatus } from "./sonar.mjs";
 import { readLines, root, treeHash, writeAtomic } from "./state.mjs";
@@ -87,6 +90,19 @@ function restartedTooOften(events, receipts) {
   return [...starts.values()].some((count) => count > segments);
 }
 
+/** Undefined without a ledger. One that cannot be read or verified is not intact. */
+function readCrew(runDir) {
+  const file = ledgerPath(runDir);
+  if (!existsSync(file)) return undefined;
+  try {
+    const ledger = readLedger(file);
+    return { intact: chainProblems(ledger).length === 0, ledger };
+  } catch {
+    // A corrupt record: the report says HELD instead of failing.
+    return { intact: false, ledger: [] };
+  }
+}
+
 /** Recomputes local quality from disk. CLEAN says nothing about authenticity or external quality. */
 export function assessRun(runDir) {
   const identity = loadIdentity(runDir);
@@ -101,6 +117,8 @@ export function assessRun(runDir) {
   const check = (bad, problem) => bad && problems.push(problem);
   check(receipts.some((r) => r.type === "start" && r.identity !== identityDigest(identity)), "run identity changed between segments");
   check(jobs.length === 0, "no jobs ran");
+  const crew = readCrew(runDir);
+  check(crew?.intact === false, "the repair ledger is not intact");
   check(restartedTooOften(readLines(eventsFile(runDir)), receipts), "a job restarted more often than the run did");
   check(jobs.some((j) => j.proof !== "PROVEN"), "some jobs are held, stale, missing or unfinished");
   const proven = jobs.filter((j) => j.proof === "PROVEN");
@@ -119,18 +137,11 @@ export function assessRun(runDir) {
   let status = stopped ? stop.status : "UNSTOPPED";
   if (status === "COMPLETE" && (config.maxJobs || total + 5 < config.durationMs || stop.finalCheck === "not run")) status = "PARTIAL";
   const longestMs = Math.max(0, ...receipts.map((r) => r.elapsedMs ?? 0));
-  return { identity, receipts, journal, jobs, status, longestMs, problems, quality: problems.length === 0 ? "CLEAN" : "NOT CLEAN" };
+  return { identity, receipts, journal, jobs, crew, status, longestMs, problems, quality: problems.length === 0 ? "CLEAN" : "NOT CLEAN" };
 }
 
-export function buildReport(runDir, { sonarFile, revision } = {}) {
-  const { identity, receipts, journal, jobs, status, longestMs, problems, quality } = assessRun(runDir);
-  const proven = jobs.filter((j) => j.proof === "PROVEN");
-  const stop = receipts.findLast((r) => r.type === "stop");
-  const stopped = stop && receipts.at(-1) === stop;
-  const count = (proof) => jobs.filter((j) => j.proof === proof).length;
-  const outcome = (name) => proven.filter((j) => j.triage.outcome === name).length;
-  const current = treeHash() === identity.tree;
-
+/** One entry per signature and verdict, most frequent first. */
+function groupVerdicts(proven) {
   const groups = new Map();
   for (const job of proven) {
     for (const v of job.triage.verdicts) {
@@ -141,41 +152,78 @@ export function buildReport(runDir, { sonarFile, revision } = {}) {
       groups.set(key, group);
     }
   }
-  const all = [...groups.values()].sort((a, b) => b.occurrences - a.occurrences);
-  const findings = all.filter((g) => !g.control);
-  const controls = all.filter((g) => g.control);
-  const describe = (g) => [
-    `- **${g.verdict}** \`${g.signature}\` ${clean(g.testId)} — ${clean(g.errorType)}: ${clean(g.message)}`,
-    `  - occurrences: ${g.occurrences}; attempts in first observation: ${g.attempts.join(", ")}; jobs: ${g.jobs.join(", ")}`,
-    ...(g.inputSha256 ? [`  - input sha256: ${g.inputSha256}`] : []),
-    `  - repro: \`${repro(g)}\``,
-  ].join("\n");
+  return [...groups.values()].sort((a, b) => b.occurrences - a.occurrences);
+}
 
-  const sonar = sonarStatus(sonarFile, revision);
-  const unresolved = jobs.filter((j) => j.proof !== "PROVEN");
-  let next = "Review this report; no failures were observed in the sampled inputs (this is not proof of absence).";
-  if (!stop) next = "The run has not stopped cleanly: check the process, then resume it.";
-  else if (!current) next = "The source tree has changed since this run; start a new run before relying on it.";
-  else if (findings.length > 0) next = `Reproduce signature ${findings[0].signature} and decide whether it is a parser defect or a check defect.`;
-  else if (unresolved.length > 0) next = `Inspect ${unresolved.length} job(s) without proof before accepting the run.`;
-  else if (status !== "COMPLETE") next = "The full-length run is still outstanding; decide whether to launch or resume it.";
-  else if (quality !== "CLEAN") next = "Resolve the local quality problems listed above before accepting the run.";
+const describe = (g) => [
+  `- **${g.verdict}** \`${g.signature}\` ${clean(g.testId)} — ${clean(g.errorType)}: ${clean(g.message)}`,
+  `  - occurrences: ${g.occurrences}; attempts in first observation: ${g.attempts.join(", ")}; jobs: ${g.jobs.join(", ")}`,
+  ...(g.inputSha256 ? [`  - input sha256: ${g.inputSha256}`] : []),
+  `  - repro: \`${repro(g)}\``,
+].join("\n");
 
+function headerLines({ identity, status, problems, quality }, current) {
+  const match = current ? "matches the checkout" : "STALE: checkout differs";
   return [
     "# NightWatch morning report",
     "",
-    `Run \`${identity.runId}\` · tree \`${identity.tree.slice(0, 16)}\` (${current ? "matches the checkout" : "STALE: checkout differs"}) · status **${status}**`,
+    `Run \`${identity.runId}\` · tree \`${identity.tree.slice(0, 16)}\` (${match}) · status **${status}**`,
     "",
     `Local quality: **${quality}** (execution status and quality are separate; this is not an external quality or authenticity claim)`,
     ...problems.map((p) => `- ${clean(p)}`),
     "",
+  ];
+}
+
+function targetText({ maxJobs, durationMs }) {
+  if (maxJobs) return `a ${maxJobs}-job bounded demo (no duration target)`;
+  return `${minutes(durationMs)} min target`;
+}
+
+function observedLines({ identity, receipts, journal, longestMs }, stop) {
+  return [
     "## Observed time",
     `- first start: ${receipts[0]?.at ?? "none"}`,
-    `- last stop: ${stopped ? stop.at : "none recorded"}`,
-    `- monotonic observed: ${minutes(observedMs(receipts))} min of ${identity.config.maxJobs ? `a ${identity.config.maxJobs}-job bounded demo (no duration target)` : `${minutes(identity.config.durationMs)} min target`}`,
+    `- last stop: ${stop ? stop.at : "none recorded"}`,
+    `- monotonic observed: ${minutes(observedMs(receipts))} min of ${targetText(identity.config)}`,
     `- longest single segment: ${minutes(longestMs)} min (the total adds separate segments and is not continuous execution)`,
     `- segments: ${new Set(receipts.map((r) => r.segment)).size}; missed slots: ${journal.filter((e) => e.type === "slot.missed").length}`,
     "",
+  ];
+}
+
+const short = (commit) => clean(commit).slice(0, 12);
+const readyLine = ({ message, file, pull, commit }) => `- ready: ${clean(message)} — ${clean(file)} — pull request ${clean(pull)}, commit ${short(commit)}`;
+const setAsideLine = ({ repairId, outcome, reason }) => `- ${outcome} ${clean(repairId)}: ${clean(reason)}`;
+
+function tirionLine({ runs, seconds, costUsd }) {
+  const cost = costUsd === null ? "cost not fully reported" : `cost $${costUsd.toFixed(2)}`;
+  return `Tirion ran ${runs} times, ${Math.round(seconds)} seconds, ${cost}`;
+}
+
+function repairLines(crew, runId) {
+  if (!crew) return [];
+  if (!crew.intact) return ["## Repairs", "HELD: the repair ledger is not intact", ""];
+  const { repairs, issuesFixed, tirion } = shiftSummary({ ledger: crew.ledger });
+  const setAside = setAsideRepairs(crew.ledger);
+  const open = openRepairs(crew.ledger);
+  const example = issuesFixed[0]?.repairId ?? setAside[0]?.repairId ?? "REPAIR";
+  return [
+    "## Repairs",
+    `- ready: ${repairs.ready}; rejected: ${repairs.rejected}; held: ${repairs.held}`,
+    ...(open > 0 ? [`- still open: ${open}`] : []),
+    ...issuesFixed.map(readyLine),
+    ...setAside.map(setAsideLine),
+    tirionLine(tirion),
+    `Trail of one repair: \`npm run crew -- trace ${clean(runId)} ${clean(example)}\``,
+    "",
+  ];
+}
+
+function coverageLines({ jobs }, proven) {
+  const count = (proof) => jobs.filter((j) => j.proof === proof).length;
+  const outcome = (name) => proven.filter((j) => j.triage.outcome === name).length;
+  return [
     "## Coverage and counts",
     `- jobs started: ${jobs.length}; proven: ${proven.length}; held: ${count("HELD")}; stale: ${count("STALE")}; missing: ${count("MISSING")}; unfinished: ${count("UNFINISHED")}`,
     `- generated cases: ${sum(proven, "cases")} (${sum(proven, "mutated")} deliberately malformed), ${(sum(proven, "bytes") / 1e6).toFixed(1)} MB parsed`,
@@ -186,6 +234,11 @@ export function buildReport(runDir, { sonarFile, revision } = {}) {
     `- scout task attempts: ${jobs.reduce((n, j) => n + j.scoutRuns, 0)}`,
     `- interrupted scout tasks safely run again: ${proven.reduce((n, j) => n + j.scoutRetries, 0)}`,
     "",
+  ];
+}
+
+function findingLines(findings, controls) {
+  return [
     "## Findings",
     findings.length === 0 ? "None observed." : findings.slice(0, 20).map(describe).join("\n"),
     ...(findings.length > 20 ? [`(${findings.length - 20} more signatures omitted)`] : []),
@@ -193,21 +246,91 @@ export function buildReport(runDir, { sonarFile, revision } = {}) {
     "## Labelled controls (not product findings)",
     controls.length === 0 ? "None in this run." : controls.map(describe).join("\n"),
     "",
+  ];
+}
+
+function gapLine({ jobId, proof, reason }) {
+  const why = reason ? ` — ${clean(reason)}` : "";
+  return `- ${jobId}: ${proof}${why}`;
+}
+
+function holdLines(unresolved, holdReason) {
+  return [
     "## Holds and gaps",
-    unresolved.length === 0 ? "None." : unresolved.slice(0, 20).map((j) => `- ${j.jobId}: ${j.proof}${j.reason ? ` — ${clean(j.reason)}` : ""}`).join("\n"),
-    ...(stop?.holdReason ? [`- run held: ${clean(stop.holdReason)}`] : []),
+    unresolved.length === 0 ? "None." : unresolved.slice(0, 20).map(gapLine).join("\n"),
+    ...(holdReason ? [`- run held: ${clean(holdReason)}`] : []),
     "",
+  ];
+}
+
+function sonarLine(sonar) {
+  if (sonar.status === "PENDING") return `- SonarQube: PENDING — ${sonar.reason}`;
+  return `- SonarQube: ${sonar.findings} finding(s) reported for ${sonar.revision} ${JSON.stringify(sonar.bySeverity)}; not a gate verdict`;
+}
+
+function qualityLines(stop, sonar) {
+  return [
     "## Quality checks",
-    `- final shuffled suite: ${stopped ? stop.finalCheck : "not run"}`,
-    `- SonarQube: ${sonar.status === "PENDING" ? `PENDING — ${sonar.reason}` : `${sonar.findings} finding(s) reported for ${sonar.revision} ${JSON.stringify(sonar.bySeverity)}; not a gate verdict`}`,
+    `- final shuffled suite: ${stop ? stop.finalCheck : "not run"}`,
+    sonarLine(sonar),
     "- lint, type check, coverage: not configured",
     "- main branch status: not assessed",
     "",
+  ];
+}
+
+function methodLines(crew) {
+  const night = "Scout and Triage are Omega 1.9.0 agents driven by a fixed local policy.";
+  if (!crew) return ["## Method", `${night} No language model was called and no code was edited.`, ""];
+  return [
     "## Method",
-    "Scout and Triage are Omega 1.9.0 agents driven by a fixed local policy. No language model was called and no code was edited.",
+    `${night} They called no language model and edited no code.`,
+    "The repair crew is three Omega agents with a fixed local policy. Tirion (a coding tool that uses a language model) wrote the repairs in throwaway clones. No repair was merged by the program.",
     "",
+  ];
+}
+
+function nextDecision({ stop, current, findings, unresolved, status, quality }) {
+  if (!stop) return "The run has not stopped cleanly: check the process, then resume it.";
+  if (!current) return "The source tree has changed since this run; start a new run before relying on it.";
+  if (findings.length > 0) return `Reproduce signature ${findings[0].signature} and decide whether it is a parser defect or a check defect.`;
+  if (unresolved.length > 0) return `Inspect ${unresolved.length} job(s) without proof before accepting the run.`;
+  if (status !== "COMPLETE") return "The full-length run is still outstanding; decide whether to launch or resume it.";
+  if (quality !== "CLEAN") return "Resolve the local quality problems listed above before accepting the run.";
+  return "Review this report; no failures were observed in the sampled inputs (this is not proof of absence).";
+}
+
+/** Pull requests that wait for a person are named before anything else. */
+function waitingLines(crew) {
+  if (!crew?.intact) return [];
+  const pulls = shiftSummary({ ledger: crew.ledger }).issuesFixed.map((issue) => clean(issue.pull));
+  return pulls.length > 0 ? [`Pull requests waiting for a person: ${pulls.join(", ")}. Review each, then merge or close it.`] : [];
+}
+
+export function buildReport(runDir, { sonarFile, revision } = {}) {
+  const assessed = assessRun(runDir);
+  const { identity, receipts, jobs, crew, status, quality } = assessed;
+  const proven = jobs.filter((j) => j.proof === "PROVEN");
+  const unresolved = jobs.filter((j) => j.proof !== "PROVEN");
+  const stop = receipts.findLast((r) => r.type === "stop");
+  const lastStop = receipts.at(-1) === stop ? stop : undefined;
+  const current = treeHash() === identity.tree;
+  const all = groupVerdicts(proven);
+  const findings = all.filter((g) => !g.control);
+  const controls = all.filter((g) => g.control);
+
+  return [
+    ...headerLines(assessed, current),
+    ...observedLines(assessed, lastStop),
+    ...repairLines(crew, identity.runId),
+    ...coverageLines(assessed, proven),
+    ...findingLines(findings, controls),
+    ...holdLines(unresolved, stop?.holdReason),
+    ...qualityLines(lastStop, sonarStatus(sonarFile, revision)),
+    ...methodLines(crew),
     "## Next human decision",
-    next,
+    ...waitingLines(crew),
+    nextDecision({ stop, current, findings, unresolved, status, quality }),
     "",
   ].join("\n");
 }

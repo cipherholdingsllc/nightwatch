@@ -8,13 +8,14 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { storyPrinter, writeNightLog } from "./nightlog.mjs";
 import { redact } from "./process.mjs";
+import { writeReport } from "./report.mjs";
 import { createRun, loadIdentity, observedMs, receiptsFile, runDirectory } from "./runner.mjs";
 import { acquireLock, appendLine, isAlive, readLines, root } from "./state.mjs";
 
 const HOUR_MS = 3_600_000;
 const RESTART_DELAYS_MS = [2000, 10_000, 30_000];
 const GRACES = { disconnectMs: 20_000, killMs: 10_000, oldChildMs: 30_000 };
-const POLL_MS = 1000;
+const POLL_MS = 2000;
 // cli.mjs does not watch its channel, so this makes the test night stop when the shift goes away.
 // The channel is unreferenced, or listening would keep a finished child alive.
 const PARENT_WATCH = 'process.on("disconnect", () => process.kill(process.pid, "SIGTERM")); process.channel?.unref();';
@@ -166,6 +167,16 @@ function quietly(print, action) {
   };
 }
 
+/** The night wrote its report before the crew was done, so it is written once more. */
+function refreshReport(runDir, print) {
+  if (!existsSync(path.join(runDir, "public/report.md")) || !existsSync(ledgerOf(runDir))) return;
+  try {
+    writeReport(runDir);
+  } catch (error) {
+    print(`report not updated: ${redact(error.message, { root })}`);
+  }
+}
+
 function printPaths(runDir, print) {
   const log = writeNightLog(runDir);
   const report = path.join(runDir, "public/report.md");
@@ -200,6 +211,7 @@ export async function runShift({ runDir, commands, clock = realClock, signal, pr
       signal?.removeEventListener("abort", abort);
     }
     tell({ final: true });
+    refreshReport(runDir, print);
     quietly(print, () => printPaths(runDir, print))();
     if (shift.gaveUp) return { status: "gave-up" };
     return { status: signal?.aborted ? "stopped" : "done" };

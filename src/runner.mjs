@@ -8,6 +8,7 @@ import { JOB_ID, paths, POLICY_ID, runJob } from "./agents.mjs";
 import { caseSpec, seedFrom, TIMEZONES } from "./campaign.mjs";
 import { completedList, eventLetter, historyProblem, splitPasses } from "./history.mjs";
 import { assessRun, writeReport } from "./report.mjs";
+import { eventsFile, journalFile, loadIdentity, observedMs, receiptsFile, runDirectory } from "./run-files.mjs";
 import { acquireLock, appendLine, isAlive, readLines, readSealed, root, treeHash, writeAtomic } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
@@ -18,10 +19,7 @@ export const identityDigest = (identity) => sha256(JSON.stringify(identity));
 
 export const DEFAULTS = { durationMs: 390 * 60_000, intervalMs: 60_000, casesPerBatch: 80, maxSize: 2000, suiteEvery: 10, controls: false, maxJobs: 0 };
 
-export const runDirectory = (runId) => {
-  if (!/^[A-Za-z0-9][\w-]{0,63}$/.test(runId)) throw new Error("run ID must be 1-64 letters, digits, '-' or '_'");
-  return path.join(root, "runs", runId);
-};
+export { eventsFile, journalFile, loadIdentity, observedMs, receiptsFile, runDirectory } from "./run-files.mjs";
 
 export function createRun(runId = `night-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(3).toString("hex")}`, overrides = {}) {
   const runDir = runDirectory(runId);
@@ -37,11 +35,6 @@ export function createRun(runId = `night-${new Date().toISOString().replace(/\D/
   return runId;
 }
 
-export const loadIdentity = (runDir) => JSON.parse(readFileSync(path.join(runDir, "identity.json"), "utf8"));
-export const journalFile = (runDir) => path.join(runDir, "state/journal.jsonl");
-export const receiptsFile = (runDir) => path.join(runDir, "state/receipts.jsonl");
-export const eventsFile = (runDir) => path.join(runDir, "state/events.jsonl");
-
 /** Ways the run's bound identity differs from this directory, checkout and runtime. */
 export function identityProblems(runDir, identity) {
   const checks = [
@@ -54,13 +47,6 @@ export function identityProblems(runDir, identity) {
     [identity.configDigest === sha256(JSON.stringify(identity.config)), "configuration digest does not match"],
   ];
   return checks.filter(([ok]) => !ok).map(([, problem]) => problem);
-}
-
-/** Monotonic time observed across all segments of a run. */
-export function observedMs(receipts) {
-  const segments = new Map();
-  for (const r of receipts) segments.set(r.segment, Math.max(segments.get(r.segment) ?? 0, r.elapsedMs ?? 0));
-  return [...segments.values()].reduce((a, b) => a + b, 0);
 }
 
 const whole = (value) => Number.isInteger(value) && value >= 0;
@@ -161,13 +147,21 @@ export function verifyRun(runDir) {
 
 const finalIdentity = (identity) => ({ ...identity, config: { ...identity.config, controls: false, suiteEvery: 1 } });
 
-/** True only when a saved job is exactly what this run would plan at `position`, with run-local scratch. */
+// A saved run may be checked in another folder, so only the shape of its recorded path can be judged.
+function isRunScratch(runId, scratch) {
+  const ending = path.join(path.sep, "runs", runId, "state", "scratch");
+  return typeof scratch === "string" && path.isAbsolute(scratch) && path.normalize(scratch) === scratch && scratch.endsWith(ending);
+}
+
+/** True only when a saved job is exactly what this run would plan at `position`, with scratch inside a run of this ID. */
 export function matchesPlan(identity, job, position) {
   try {
     const final = job.final === true;
     if (final && identity.config.maxJobs) return false;
-    const scratch = path.join(runDirectory(identity.runId), "state/scratch");
+    runDirectory(identity.runId); // refuses an unsafe run ID
+    const { scratch } = job.task;
     const expected = planJob(final ? finalIdentity(identity) : identity, position, scratch);
+    if (expected.task.kind === "cases" && !isRunScratch(identity.runId, scratch)) return false;
     if (final) expected.final = true;
     // Pauses exist only for the bounded recovery demonstration.
     const bounded = (ms) => identity.config.maxJobs > 0 && Number.isInteger(ms) && ms > 0 && ms <= MAX_PAUSE_MS;
@@ -232,7 +226,7 @@ function closedJobs({ runDir, identity, journal, receipts }) {
 }
 
 /** Reconciles interrupted jobs first: adopt what is proven, resume from checkpoints, hold the rest. */
-async function reconcile({ runDir, identity, startedIds, finished, record, receipt, execute }) {
+async function reconcile({ runDir, identity, startedIds, finished, record, receipt, execute, scratch }) {
   // A job closed here gets its heartbeat like any other, or a later resume would count it as lost.
   const hold = (jobId, reason) => {
     record({ type: "job.held", jobId, reason });
@@ -247,8 +241,10 @@ async function reconcile({ runDir, identity, startedIds, finished, record, recei
       continue;
     }
     const saved = readDefinition(file);
-    if (saved && matchesPlan(identity, saved, position)) await execute(saved);
-    else hold(jobId, "saved job plan does not match this run");
+    if (!saved || !matchesPlan(identity, saved, position)) hold(jobId, "saved job plan does not match this run");
+    // A worker writes into the scratch directory, so only this run's real one will do.
+    else if (saved.task.scratch !== undefined && saved.task.scratch !== scratch) hold(jobId, "saved job names another scratch directory");
+    else await execute(saved);
   }
 }
 
@@ -356,7 +352,7 @@ export async function executeRun(runId, { demo = {}, log = () => {} } = {}) {
 
     const { execute, startJob, wasInterrupted } = jobRunner({ runDir, record, receipt, signal: controller.signal, demo, log });
     const startedIds = [...new Set(journal.filter((e) => e.type === "job.start").map((e) => e.jobId))];
-    await reconcile({ runDir, identity, startedIds, finished, record, receipt, execute });
+    await reconcile({ runDir, identity, startedIds, finished, record, receipt, execute, scratch });
 
     const remaining = config.maxJobs ? Infinity : Math.max(0, config.durationMs - before);
     const slots = await runSlots({ identity, index: startedIds.length, remaining, elapsed, signal: controller.signal, segment, scratch, record, startJob });

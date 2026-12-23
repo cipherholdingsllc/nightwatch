@@ -16,6 +16,12 @@
     "night": "node src/cli.mjs night",
     "report": "node src/cli.mjs report",
     "repro": "node src/cli.mjs repro",
-    "summarize": "node src/cli.mjs summarize"
+    "summarize": "node src/cli.mjs summarize",
+    "shift": "node src/shift.mjs",
+    "crew": "node src/crew.mjs",
+    "merge": "node src/merge.mjs",
+    "log": "node src/nightlog.mjs",
+    "exam": "node src/exam.mjs",
+    "publish-log": "node src/publish.mjs"
   }
 }
