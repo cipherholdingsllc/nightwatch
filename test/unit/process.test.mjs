@@ -67,5 +67,6 @@ describe("cleanEnv and redact", () => {
     assert.equal(redact(`${os.homedir()}/work/repo/a.js`, { root: `${os.homedir()}/work/repo` }), "<root>/a.js");
     assert.equal(redact(`${os.homedir()}/a`), "<home>/a");
     assert.equal(redact("y".repeat(5000)).length, 2000);
+    assert.equal(redact("y".repeat(5000), { limit: Infinity }).length, 5000);
   });
 });

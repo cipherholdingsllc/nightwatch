@@ -5,7 +5,8 @@ const MAX_AGE_MS = 24 * 3600_000;
 
 export function sonarStatus(file, revision, now = Date.now()) {
   const pending = (reason) => ({ status: "PENDING", reason });
-  if (!file) return pending("no analyzer export supplied; findings unknown");
+  // null is an export that was named but is missing: reading it below fails.
+  if (file === undefined) return pending("no analyzer export supplied; findings unknown");
   if (!/^[0-9a-f]{40}$/.test(revision ?? "")) return pending("the exact 40-character revision was not supplied");
   let data;
   try {

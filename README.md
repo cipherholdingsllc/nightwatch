@@ -1,5 +1,7 @@
 # NightWatch
 
+[SonarQube Cloud project](https://sonarcloud.io/summary/overall?id=cipherholdingsllc_nightwatch&branch=main) · [Pull requests of the repair crew](https://github.com/cipherholdingsllc/nightwatch/pulls?q=is%3Apr+head%3Anightwatch%2F)
+
 NightWatch fixes your code overnight, and proves every fix.
 
 At night, two agents called Scout and Triage test the project and check any failure again before they report it. A repair crew of Picker, Fixer and Gatekeeper takes small SonarQube issues and turns them into pull requests. In the morning a person reads the results. The crew never merges; merging is decided outside the crew, by a person or under a rule a person has set.
@@ -79,7 +81,7 @@ How to see it in the log: `npm run log -- ID` shows `process stopped (last sign 
 - accept pending or unknown as passed
 - change tests or configuration
 
-Who merges: pull requests 1 and 2 were merged by Claude Code after the owner said yes to each one. During the night run `night2-20261223` (started 2026-12-23 at 03:36 local time) the owner allowed green pull requests of the repair crew to be merged without asking each time. Claude Code does this merging with a small script that runs outside NightWatch; the repair crew itself still cannot merge. The script merges only when the repair ledger is intact and says the repair is ready, the tests, the exam and SonarQube passed for that exact commit, the pull request still has that commit, it changes only files under `src/`, and, if the main branch has moved since the fix was tested, the unit tests and the exam pass again on the combined code. It stops merging if SonarQube does not pass on the main branch afterwards. Text inside the crew's pull requests says "A person merges" because that is the crew's default wording; in this night the merges were done as described here.
+Who merges: pull requests 1 and 2 were merged by Claude Code after the owner said yes to each one. During the night run `night2-20261223` (started 2026-12-23 at 03:36 local time) the owner allowed green pull requests of the repair crew to be merged without asking each time. Claude Code does this merging with a small script that runs outside NightWatch; the repair crew itself still cannot merge. The script merges only when the repair ledger is intact and says the repair is ready, the tests, the exam and SonarQube passed for that exact commit, the pull request still has that commit, it changes only files under `src/`, and, if the main branch has moved since the fix was tested, the unit tests and the exam pass again on the combined code. It stops merging if SonarQube does not pass on the main branch afterwards. Text inside the crew's pull requests says "A person merges" because that is the crew's default wording; in this night the merges were done as described here. The same rule covers a second run of the repair crew, `crew2-20261223`, started on 2026-12-23 at 04:02 local time in its own folder, with the owner's yes. The reason: the first crew stopped after three fixes, because at that time it counted its own fixes and not the open pull requests on GitHub. This was corrected in pull request 6. Claude Code also merged its own reviewed pull requests with the improvements made during the night (4, 6 and 9 and later ones on branches that start with `best/`) under the same permission, only after the tests, the exam and SonarQube passed; for changes to the README alone, such as pull request 4, only SonarQube had to pass.
 
 ## Read the results
 
@@ -92,6 +94,8 @@ npm run merge -- ID NUMBER           # a person at a terminal merges one ready p
 npm run publish-log -- ID            # copy the logs for an outside reader; add --partial for an unfinished run
 ```
 
+A file given to `npm run summarize` or `--sonar` must lie in the folder the command runs in.
+
 - **COMPLETE**: the test night reached its time target and ran the final test suite.
 - **PARTIAL**: the run ended before that.
 - **HELD**: something could not be trusted, so it was set aside for a person.
@@ -103,7 +107,7 @@ npm run publish-log -- ID            # copy the logs for an outside reader; add 
 
 | Group | Source files in `src/` |
 | --- | --- |
-| Test night | `cli`, `runner`, `agents`, `worker`, `suite`, `limits`, `campaign`, `history`, `summarize` |
+| Test night | `cli`, `runner`, `agents`, `worker`, `suite`, `limits`, `campaign`, `history`, `summarize`, `paths` |
 | Repair crew | `crew`, `crew-config`, `repair-model`, `issues`, `github`, `fixer`, `workspace`, `patch-guard`, `action-gate`, `exam` |
 | Evidence | `ledger`, `run-chain`, `graph`, `state`, `run-files`, `nightlog`, `report`, `sonar`, `publish` |
 | Tools | `shift`, `merge`, `leash`, `process`, `smoke`, `recovery` |
@@ -123,6 +127,7 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 - The hash chains of the journal, the receipts and the repair ledger notice edits, removals, swaps and a journal cut after a receipt. They do not notice a cut of the last receipts, or somebody who rewrites everything. Digests and chains are not signatures.
 - The exam covers the summarizer, not the whole program.
 - Only small issues are tried.
+- The crew does not combine two of its own fixes. Its next fix can start before the last one is merged. If both change the same lines, the second pull request conflicts; it stays open for a person. This happened once, with pull requests 7 and 8.
 - The project's tests run the changed code with the rights of the person who started NightWatch. The patch guard checks the text of a change, not what it does when it runs; a separate user or machine is the way to isolate it.
 - A Scout task gets only a few attempts. If all are interrupted, the job is held.
 - Only a limited number of failing cases per batch are checked again. The rest are counted as omitted.
@@ -132,4 +137,4 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 
 ## Made with
 
-Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently. Claude Code also merged green pull requests as described above. The Devin GitHub app reviews pull requests in this repository automatically. It wrote none of the code. Its review of pull request 1 listed 10 possible issues.
+Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently. Claude Code also merged green pull requests as described above. The Devin GitHub app reviews pull requests in this repository automatically. It wrote none of the code. Its reviews of pull requests 1 and 9 listed 12 possible issues; Claude Code checked each one, Tirion fixed 11 in pull requests 6 and 9, and one is described under "Limits".
