@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSy
 import path from "node:path";
 import { decide } from "./action-gate.mjs";
 import { inspectPatch } from "./patch-guard.mjs";
-import { cleanEnv, hasCredential, redact, runCommand } from "./process.mjs";
+import { cleanEnv, hasCredential, LEASH, redact, runCommand } from "./process.mjs";
 import { writeAtomic } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
@@ -183,8 +183,8 @@ async function commit(context, { message, files }) {
 }
 
 function checkStatus(result, signal) {
-  // -1 covers a timeout, an abort, a signal and a program that never started.
-  if (signal?.aborted || result.timedOut || result.code === -1) return "unknown";
+  // -1 is a timeout or an abort. The leash gives 127 for a program that never started and more for a signal.
+  if (signal?.aborted || result.timedOut || result.code === -1 || result.code >= 127) return "unknown";
   return result.code === 0 ? "passed" : "failed";
 }
 
@@ -192,8 +192,8 @@ async function runEach(context, signal) {
   const results = [];
   let status = "unknown";
   for (const command of context.config.checks) {
-    const [program, ...args] = command;
-    const result = await context.run(program, args, { cwd: context.directory, env: cleanEnv(), timeoutMs: context.config.checkTimeoutMs, signal });
+    // Leashed, so checks do not run on after a killed crew. The record keeps the configured command.
+    const result = await context.run(process.execPath, [LEASH, ...command], { cwd: context.directory, env: cleanEnv(), timeoutMs: context.config.checkTimeoutMs, signal });
     results.push({ command: [...command], code: result.code, timedOut: result.timedOut, durationMs: result.durationMs });
     status = checkStatus(result, signal);
     if (status !== "passed") break;

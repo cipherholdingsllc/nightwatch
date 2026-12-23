@@ -7,8 +7,9 @@ import { after, describe, it } from "node:test";
 import { classify, dispatchTask, paths, POLICY_ID } from "../../src/agents.mjs";
 import { seedFrom } from "../../src/campaign.mjs";
 import { assessRun, buildReport } from "../../src/report.mjs";
-import { identityDigest, matchesPlan, planJob, runDirectory, verifyRun } from "../../src/runner.mjs";
-import { appendLine, root, treeHash, writeSealed } from "../../src/state.mjs";
+import { appendRecord } from "../../src/ledger.mjs";
+import { createRun, executeRun, identityDigest, journalFile, loadIdentity, matchesPlan, planJob, runDirectory, verifyRun } from "../../src/runner.mjs";
+import { appendLine, readLines, root, treeHash, writeSealed } from "../../src/state.mjs";
 import { sha256 } from "../../src/summarize.mjs";
 
 const temporary = mkdtempSync(path.join(os.tmpdir(), "nightwatch-proof-"));
@@ -291,6 +292,99 @@ describe("proof and local quality", () => {
     assert.ok(!matchesPlan(identity, { ...job, triagePauseMs: 5 }, 0));
     assert.ok(!matchesPlan(identity, { ...job, task: { ...job.task, scratch: "/elsewhere" } }, 0));
     assert.throws(() => paths(runDir, "../job-00000"), /HOLD/);
+  });
+});
+
+describe("the scratch path of a saved job", () => {
+  const config = { durationMs: 1000, intervalMs: 100, casesPerBatch: 1, maxSize: 10, suiteEvery: 100, controls: false, maxJobs: 1 };
+  const identity = { runId: "scratch-plan", tree: "t", campaignSeed: 1, config };
+  const elsewhere = (runId) => path.join(path.sep, "another", "checkout", "runs", runId, "state", "scratch");
+  const saved = (scratch) => planJob(identity, 0, scratch);
+
+  it("may lie in another checkout, inside a run of this ID", () => {
+    assert.ok(matchesPlan(identity, saved(elsewhere(identity.runId)), 0));
+  });
+
+  it("is refused for another run, with '..', relative or missing", () => {
+    const dotted = `/another/../checkout/runs/${identity.runId}/state/scratch`;
+    for (const scratch of [elsewhere("other-run"), dotted, `runs/${identity.runId}/state/scratch`, undefined]) {
+      assert.equal(matchesPlan(identity, saved(scratch), 0), false, String(scratch));
+    }
+  });
+
+  it("makes a resuming night hold a job whose scratch is not its own", async (t) => {
+    const runId = createRun(`scratch-${process.pid}-${Date.now()}`, config);
+    const runDir = runDirectory(runId);
+    t.after(() => rmSync(runDir, { recursive: true, force: true }));
+    const job = planJob(loadIdentity(runDir), 0, elsewhere(runId));
+    mkdirSync(path.join(runDir, "state/jobs"), { recursive: true });
+    writeFileSync(paths(runDir, job.jobId).job, JSON.stringify(job));
+    appendLine(journalFile(runDir), { type: "job.start", jobId: job.jobId });
+    await executeRun(runId);
+    const journal = readLines(journalFile(runDir));
+    assert.equal(journal.find((e) => e.type === "job.held")?.reason, "saved job names another scratch directory");
+    assert.ok(!journal.some((e) => e.type === "scout.intent"));
+  });
+});
+
+describe("the report and the repair ledger", () => {
+  const A = "a".repeat(40);
+  const issue = { rule: "javascript:S1", message: "Prefer replaceAll", file: "src/x.mjs", line: 12 };
+  const picked = (repairId) => ["repair.picked", repairId, { issue }];
+  const ready = [
+    picked("r001"),
+    ["fix.started", "r001", { round: 1, attempt: 1 }],
+    ["fixer.usage", "r001", { round: 1, attempt: 1, seconds: 41, costUsd: 0.5 }],
+    ["fix.finished", "r001", { round: 1, commit: A }],
+    ["checks.finished", "r001", { commit: A, tests: "passed", exam: "passed" }],
+    ["branch.pushed", "r001", { commit: A }],
+    ["pull.opened", "r001", { commit: A, number: 7 }],
+    ["gate.observed", "r001", { commit: A, status: "passed" }],
+    ["repair.closed", "r001", { outcome: "ready" }],
+  ];
+  const others = [
+    picked("r002"),
+    ["fix.started", "r002", { round: 1, attempt: 1 }],
+    ["repair.closed", "r002", { outcome: "rejected", reason: "patch refused" }],
+    picked("r003"),
+    ["repair.closed", "r003", { outcome: "held", reason: `bad\n## injected \`code\` | ${root}/secret` }],
+    picked("r004"),
+  ];
+
+  function withLedger(entries) {
+    const { runDir } = synthetic();
+    const file = path.join(runDir, "repairs/ledger.jsonl");
+    mkdirSync(path.dirname(file));
+    for (const [type, repairId, fields] of entries) appendRecord(file, { type, repairId, ...fields });
+    return { runDir, file };
+  }
+
+  it("lists ready, rejected, held and open repairs with cleaned text", () => {
+    const report = buildReport(withLedger([...ready, ...others]).runDir);
+    assert.match(report, /- ready: 1; rejected: 1; held: 1\n- still open: 1\n/);
+    assert.match(report, /- ready: Prefer replaceAll — src\/x\.mjs — pull request 7, commit a{12}\n/);
+    assert.match(report, /- rejected r002: patch refused\n/);
+    assert.match(report, /- held r003: bad ## injected/);
+    assert.match(report, /Tirion ran 2 times, 41 seconds, cost not fully reported/);
+    assert.match(report, /Pull requests waiting for a person: 7\./);
+    assert.ok(!report.includes("\n## injected") && !report.includes("`code`") && !report.includes(root));
+  });
+
+  it("says 1 time for one run", () => {
+    assert.match(buildReport(withLedger(ready).runDir), /Tirion ran 1 time, 41 seconds, cost \$0\.50/);
+  });
+
+  it("is HELD and NOT CLEAN when the chain is broken", () => {
+    const { runDir, file } = withLedger(ready);
+    writeFileSync(file, readFileSync(file, "utf8").replace("Prefer replaceAll", "Something else"));
+    const report = buildReport(runDir);
+    assert.match(report, /HELD: the repair ledger is not intact/);
+    assert.match(report, /Local quality: \*\*NOT CLEAN\*\*/);
+    assert.ok(!report.includes("Pull requests waiting") && !report.includes("- ready:"));
+  });
+
+  it("still says that no language model was called without a ledger", () => {
+    assert.match(buildReport(synthetic().runDir), /No language model was called/);
   });
 });
 

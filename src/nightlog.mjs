@@ -12,6 +12,7 @@ import { readLines, readSealed, root, writeAtomic } from "./state.mjs";
 
 const MAX_TEXT = 110;
 const MAX_MESSAGE = 70;
+const PICKED = "chose a small one";
 const HOUR_MS = 3_600_000;
 const FOLLOW_MS = 2000;
 const STEPS = 8;
@@ -26,7 +27,7 @@ function cleanText(value, max = MAX_TEXT) {
   return safe.replaceAll(/\s+/g, " ").trim().slice(0, max);
 }
 
-const line = (at, agent, text, tone = "info") => ({ at, agent, text: cleanText(text), tone });
+const line = (at, agent, text, tone = "info", max = MAX_TEXT) => ({ at, agent, text: cleanText(text, max), tone });
 const two = (value) => String(value).padStart(2, "0");
 const clockTime = (at) => `${two(new Date(at).getHours())}:${two(new Date(at).getMinutes())}`;
 const dateOf = (at) => {
@@ -195,10 +196,14 @@ function isReady({ pushed, pull, checks, gate }) {
   return Boolean(pushed && pull) && checks?.passed === true && checks.commit === pushed && gate?.status === "passed" && gate.commit === pushed;
 }
 
+// The place is never cut, so the message gives up the room.
 function pickedText({ issue }) {
-  if (!issue) return "chose a small one";
+  if (!issue) return PICKED;
   const where = issue.line ? `${issue.file} line ${issue.line}` : issue.file;
-  return `chose a small one: ${cleanText(issue.message, MAX_MESSAGE)} (${cleanText(where)})`;
+  const place = `(${cleanText(where, Infinity)})`;
+  const room = MAX_TEXT - `${PICKED}:  ${place}`.length;
+  const message = cleanText(issue.message, Math.max(0, Math.min(MAX_MESSAGE, room))).trimEnd();
+  return [`${PICKED}:`, message, place].filter(Boolean).join(" ");
 }
 
 function finishedText(record, ledger) {
@@ -247,7 +252,7 @@ function scanLine(record) {
 
 const LEDGER_LINES = {
   "scan.finished": scanLine,
-  "repair.picked": (r, repair) => line(r.at, "picker", pickedText(repair)),
+  "repair.picked": (r, repair) => line(r.at, "picker", pickedText(repair), "info", Infinity),
   "fix.started": (r) => line(r.at, "fixer", r.attempt > 1 ? "Tirion was cut off, starting that fix again" : "Tirion is fixing it", r.attempt > 1 ? "stopped" : "info"),
   "fix.finished": (r, repair, ledger) => line(r.at, "fixer", finishedText(r, ledger)),
   "fix.failed": (r) => line(r.at, "fixer", `fix refused: ${r.reason}`, "failed"),

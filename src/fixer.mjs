@@ -2,7 +2,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { createShellSubagentProfile, FileSubagentSessionStore, LocalSandbox, SubagentSupervisor } from "@future-agi/omega-core";
-import { cleanEnv, redact } from "./process.mjs";
+import { cleanEnv, LEASH, redact } from "./process.mjs";
 
 const OPEN = "<<<SCANNER_DATA";
 const CLOSE = "SCANNER_DATA>>>";
@@ -84,7 +84,9 @@ async function runSession({ config, cwd, prompt, sessionFile, signal }) {
   try {
     sandbox = new LocalSandbox({ mode: "local", root: cwd, inheritEnv: false, network: "full", confineShell: "off", maxOutputBytes: 8_000_000 });
     await supervisor.sweepStaleSessions();
-    const profile = createShellSubagentProfile({ id: "tirion", name: "Tirion", runtime: "code-agent", command, args: tirionArgs(config.fixer), env: environment(), timeoutMs });
+    // The leash stops Tirion when this process dies, or it would go on working and spending.
+    const args = [LEASH, command, ...tirionArgs(config.fixer)];
+    const profile = createShellSubagentProfile({ id: "tirion", name: "Tirion", runtime: "code-agent", command: process.execPath, args, env: environment(), timeoutMs });
     const session = await supervisor.start({ task: prompt, profile, sandbox, signal });
     return await supervisor.wait(session.id);
   } finally {

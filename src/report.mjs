@@ -198,7 +198,8 @@ const setAsideLine = ({ repairId, outcome, reason }) => `- ${outcome} ${clean(re
 
 function tirionLine({ runs, seconds, costUsd }) {
   const cost = costUsd === null ? "cost not fully reported" : `cost $${costUsd.toFixed(2)}`;
-  return `Tirion ran ${runs} times, ${Math.round(seconds)} seconds, ${cost}`;
+  const times = runs === 1 ? "time" : "times";
+  return `Tirion ran ${runs} ${times}, ${Math.round(seconds)} seconds, ${cost}`;
 }
 
 function repairLines(crew, runId) {

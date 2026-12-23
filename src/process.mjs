@@ -1,6 +1,10 @@
 // Bounded, shell-free commands for everything that touches the outside world.
 import { spawn } from "node:child_process";
 import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+/** Started in front of long-running programs, so that they die when we do. */
+export const LEASH = fileURLToPath(new URL("leash.mjs", import.meta.url));
 
 const KILL_AFTER_MS = 3000;
 const DRAIN_MS = 1000;

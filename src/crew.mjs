@@ -1,6 +1,6 @@
 // The repair crew: Picker, Fixer and Gatekeeper, three Omega agents in one checkpointed workflow per round.
 // NO LANGUAGE MODEL IS USED by these agents. The ledger decides what happens; Omega only orchestrates.
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ const ABSOLUTE_PATH = /(^|[\s'"(=:])\/[^\s'"()]+/g;
 const HANDOFF = /HANDOFF:([\w-]+):([0-9a-f]{64})/g;
 const POLICY_ID = "nightwatch:crew-policy";
 const MAX_HELD_IN_A_ROW = 3;
+const ATTEMPT_SUFFIX = /^-r\d+-a\d+$/;
 const DECIDED = new Set(["passed", "failed"]);
 const CHECK_RESULTS = new Set(["passed", "failed", "unknown"]);
 const EVENTS = new Set(["repair.picked", "fix.started", "fix.finished", "fix.failed", "checks.finished", "branch.pushed", "pull.opened", "gate.observed", "repair.closed"]);
@@ -96,18 +97,38 @@ function rethrowFatal(error) {
 
 // ---- workspaces ----
 
-const directoryOf = (ctx, repairId) => path.join(ctx.dir, "work", repairId);
+const workRoot = (ctx) => path.join(ctx.dir, "work");
 
-function workspaceFor(ctx, repairId) {
-  const { source, remoteUrl, config } = ctx;
-  return ctx.createWorkspace({ directory: directoryOf(ctx, repairId), source, remoteUrl, config, run: runCommand });
+/**
+ * Every attempt has its own folder, so a process left over from an earlier one cannot write into it.
+ * The ledger names it, so later steps and a restarted crew find it without further state.
+ */
+function directoryOf(ctx, repairId) {
+  const { round, attempt } = lastOf(readLedger(ctx.ledger), repairId, "fix.started");
+  return path.join(workRoot(ctx), `${repairId}-r${round}-a${attempt}`);
 }
 
-async function removeWorkspace(ctx, repairId) {
-  try {
-    await workspaceFor(ctx, repairId).remove();
-  } catch (error) {
-    rethrowFatal(error); // a leftover clone is tried again at the next start
+function workspaceAt(ctx, directory) {
+  const { source, remoteUrl, config } = ctx;
+  return ctx.createWorkspace({ directory, source, remoteUrl, config, run: runCommand });
+}
+
+const workspaceFor = (ctx, repairId) => workspaceAt(ctx, directoryOf(ctx, repairId));
+
+/** The folders of all attempts of one repair, also those of which only a state file is left. */
+function foldersOf(ctx, repairId) {
+  const own = readdirSync(workRoot(ctx)).filter((entry) => entry.startsWith(`${repairId}-`));
+  const names = new Set(own.map((entry) => entry.split(".")[0]));
+  return [...names].filter((name) => ATTEMPT_SUFFIX.test(name.slice(repairId.length))).map((name) => path.join(workRoot(ctx), name));
+}
+
+async function removeWorkspaces(ctx, repairId) {
+  for (const directory of foldersOf(ctx, repairId)) {
+    try {
+      await workspaceAt(ctx, directory).remove();
+    } catch (error) {
+      rethrowFatal(error); // a leftover process may still be writing; the next start tries again
+    }
   }
 }
 
@@ -124,7 +145,7 @@ function headCommit(directory) {
 
 async function closeRepair(ctx, repairId, outcome, reason) {
   await addEvent(ctx, repairId, "repair.closed", { outcome, reason: safe(ctx, reason) });
-  await removeWorkspace(ctx, repairId);
+  await removeWorkspaces(ctx, repairId);
 }
 
 // ---- Picker ----
@@ -172,14 +193,14 @@ function commitMessage(ctx, repairId, issue) {
 
 async function runTirion(ctx, flight, { issue, round, start }) {
   const { repairId } = flight;
-  const workspace = workspaceFor(ctx, repairId);
-  await removeWorkspace(ctx, repairId); // an interrupted attempt leaves a dirty clone behind
+  const directory = directoryOf(ctx, repairId);
+  const workspace = workspaceAt(ctx, directory);
   await workspace.prepare({ branch: `nightwatch/${repairId}`, start });
   flight.findings ??= await findingsOf(ctx, repairId);
   const prompt = ctx.buildPrompt({ issue, findings: flight.findings, round, editable: ctx.config.editable });
-  const sessionFile = path.join(ctx.dir, "sessions", `${repairId}.json`);
+  const sessionFile = path.join(ctx.dir, "sessions", `${path.basename(directory)}.json`);
   mkdirSync(path.dirname(sessionFile), { recursive: true });
-  const result = await ctx.runFixer({ config: ctx.config, cwd: directoryOf(ctx, repairId), prompt, sessionFile, signal: ctx.signal });
+  const result = await ctx.runFixer({ config: ctx.config, cwd: directory, prompt, sessionFile, signal: ctx.signal });
   ensureNotAborted(ctx);
   return { workspace, result };
 }
@@ -630,9 +651,9 @@ async function startSegment(ctx) {
     rethrowFatal(error); // the scan reads it again and records why it cannot
   }
   await record(ctx, { type: "crew.started", segment: records.filter((r) => r.type === "crew.started").length + 1, base });
-  // A crash between closing and removing leaves a clone behind.
-  const leftover = summaries(records).filter((r) => r.phase === "closed" && existsSync(directoryOf(ctx, r.repairId)));
-  for (const { repairId } of leftover) await removeWorkspace(ctx, repairId);
+  // A crash, or a process that was still writing, leaves folders of closed repairs behind.
+  const closed = summaries(records).filter((r) => r.phase === "closed");
+  for (const { repairId } of closed) await removeWorkspaces(ctx, repairId);
 }
 
 async function workUntilStopped(ctx) {

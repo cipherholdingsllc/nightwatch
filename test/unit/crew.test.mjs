@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -112,6 +112,7 @@ function fakeWorkspace(world) {
       });
     },
     async remove() {
+      if (world.stubborn && directory.endsWith(world.stubborn)) throw new Error("ENOTEMPTY");
       effect(world, "remove", () => rmSync(directory, { recursive: true, force: true }));
     },
   });
@@ -264,6 +265,91 @@ test("an abort leaves the attempt open and a restart repeats it", async (t) => {
   const second = await run(world);
   assert.equal(second.repairs[0].outcome, "ready", second.repairs[0].reason);
   assertSound(world, "ready");
+});
+
+const workFolders = (world) => readdirSync(path.join(world.runsRoot, RUN, "repairs/work"));
+
+/** Dependencies that note the folder of every fix, check and push. */
+function watched(world, used) {
+  const deps = depsFor(world);
+  const { createWorkspace, runFixer } = deps;
+  deps.runFixer = (request) => {
+    used.push({ step: "fix", directory: request.cwd });
+    return runFixer(request);
+  };
+  deps.createWorkspace = (options) => {
+    const workspace = createWorkspace(options);
+    const noting = (step) => (request) => {
+      used.push({ step, directory: options.directory });
+      return workspace[step](request);
+    };
+    return { ...workspace, runChecks: noting("runChecks"), push: noting("push") };
+  };
+  return deps;
+}
+
+/** The first attempt is cut off while Tirion works. */
+async function interruptFirstAttempt(world, deps) {
+  const controller = new AbortController();
+  Object.assign(world, { interrupt: true, onFix: () => controller.abort() });
+  await run(world, { deps, signal: controller.signal });
+  Object.assign(world, { interrupt: false, onFix: undefined });
+}
+
+test("a late write into an abandoned folder changes neither the commit nor the checks", async (t) => {
+  const world = makeWorld(t);
+  const used = [];
+  const deps = watched(world, used);
+  await interruptFirstAttempt(world, deps);
+  const abandoned = used[0].directory;
+  world.onFix = () => {
+    writeFileSync(headFile(abandoned), OTHER);
+    writeFileSync(path.join(abandoned, "round"), "9");
+  };
+  const { repairs } = await run(world, { deps });
+  assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+  assert.deepEqual(used.map(({ step, directory }) => `${step} ${directory.slice(-6)}`), ["fix -r1-a1", "fix -r1-a2", "runChecks -r1-a2", "push -r1-a2"]);
+  assert.equal(ofType(world, "fix.finished")[0].commit, sha256(`${BASE}:1`).slice(0, 40));
+  assert.equal(ofType(world, "checks.finished")[0].tests, "passed");
+  assert.deepEqual(workFolders(world), []);
+});
+
+test("a restart at every later step finds the folder of the attempt that finished", async (t) => {
+  const clean = makeWorld(t);
+  await interruptFirstAttempt(clean, depsFor(clean));
+  const before = clean.points;
+  await run(clean);
+  for (let k = 1; k <= clean.points - before; k += 1) {
+    for (const when of ["before", "after"]) {
+      const label = `crash ${when} point ${k}`;
+      const world = makeWorld(t);
+      const used = [];
+      const deps = watched(world, used);
+      await interruptFirstAttempt(world, deps);
+      world.crash = { k: world.points + k, when };
+      await assert.rejects(run(world, { deps }), CrashError, label);
+      world.crash = null;
+      await run(world, { deps });
+      assertSound(world, "ready");
+      const [{ repairId }] = ofType(world, "repair.picked");
+      const folder = `${repairId}-r1-a${ofType(world, "fix.started").at(-1).attempt}`;
+      const later = used.filter(({ step }) => step !== "fix").map(({ directory }) => path.basename(directory));
+      assert.ok(later.every((name) => name === folder), `${label}: ${later.join()}`);
+      assert.deepEqual(workFolders(world), [], label);
+    }
+  }
+});
+
+test("a folder that cannot be removed does not stop the crew and is swept at the next start", async (t) => {
+  const world = makeWorld(t);
+  await interruptFirstAttempt(world, depsFor(world));
+  world.stubborn = "-a1";
+  const { repairs } = await run(world);
+  assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+  assert.equal(workFolders(world).length, 1);
+  world.stubborn = undefined;
+  await run(world);
+  assert.deepEqual(workFolders(world), []);
 });
 
 async function crashEverywhere(t, verdicts) {
