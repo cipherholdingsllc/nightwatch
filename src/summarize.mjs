@@ -18,14 +18,31 @@ export function normalizeMessage(message) {
     .slice(0, 300);
 }
 
+// Splits "at name (file:line:column)" or "file:line:column" without a backtracking pattern.
+function parseFrame(line) {
+  let head = line.trimEnd();
+  if (head.endsWith(")")) head = head.slice(0, -1);
+  const parts = head.split(":");
+  if (parts.length < 3 || !parts.splice(-2).every((part) => /^\d+$/.test(part))) return null;
+  head = parts.join(":");
+  const file = head.split(/[\s()]/).pop();
+  if (!file) return null;
+  const before = head.slice(0, -file.length);
+  if (!before.endsWith("(")) return ["", "at"].includes(before.trim()) ? { file } : null;
+  const lead = before.slice(0, -1);
+  const name = lead.trim().replace(/^at\s+/, "");
+  if (!name || lead === lead.trimEnd() || /[\r\u2028\u2029]/.test(name)) return null;
+  return { name, file };
+}
+
 // Project frames only: runtime internals and dependencies are dropped, as are line/column numbers.
 export function projectFrames(stack) {
   const frames = [];
   for (const line of String(stack).split("\n")) {
-    const match = /^\s*(?:at\s+)?(?:(.+?)\s+\()?((?:file:\/\/)?[^\s()]+?):\d+:\d+\)?\s*$/.exec(line);
-    if (!match || /node_modules|^node:/.test(match[2])) continue;
-    const file = match[2].replace(/^file:\/\//, "").replace(/^.*\/(?=(src|test|lib)\/)/, "").replace(/^\/.*\//, "");
-    frames.push(`${match[1] ?? "<anonymous>"} ${file}`);
+    const frame = parseFrame(line);
+    if (!frame || /node_modules|^node:/.test(frame.file)) continue;
+    const file = frame.file.replace(/^file:\/\//, "").replace(/^.*\/(?=(src|test|lib)\/)/, "").replace(/^\/.*\//, "");
+    frames.push(`${frame.name ?? "<anonymous>"} ${file}`);
     if (frames.length === 3) break;
   }
   return frames;
