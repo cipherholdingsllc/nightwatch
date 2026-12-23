@@ -186,7 +186,7 @@ function parseJUnit(input) {
     } else {
       if (stack.length === 0) roots += 1;
       const attributes = {};
-      for (const a of rawAttributes.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attributes[a[1]] = decode(a[2] ?? a[3]);
+      for (const a of rawAttributes.matchAll(/(?<![\w:.-])([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) attributes[a[1]] = decode(a[2] ?? a[3]);
       if (tag === "testcase") {
         current = { testId: [attributes.classname, attributes.name].filter(Boolean).join(" > "), status: "pass" };
         tests.push(current);
