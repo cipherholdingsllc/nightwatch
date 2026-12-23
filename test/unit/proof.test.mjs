@@ -19,7 +19,7 @@ const omega = JSON.parse(readFileSync(path.join(root, "node_modules/@future-agi/
 let counter = 0;
 
 /** Writes a healthy one-job run (its only job is the final suite), with hooks to damage it. */
-function synthetic({ edit = () => {}, suiteStatus = "ok", finalCheck = "passed", chained = false } = {}) {
+function synthetic({ edit = () => {}, suiteStatus = "ok", finalCheck = "passed", chained = false, reason } = {}) {
   const runId = `synthetic-${(counter += 1)}`;
   const runDir = path.join(temporary, runId);
   mkdirSync(path.join(runDir, "state/jobs"), { recursive: true });
@@ -31,7 +31,7 @@ function synthetic({ edit = () => {}, suiteStatus = "ok", finalCheck = "passed",
   const outcome = suiteStatus === "ok" ? "clean-sample" : "inconclusive";
   writeFileSync(path.join(runDir, "identity.json"), JSON.stringify(identity));
   writeFileSync(files.job, JSON.stringify(job));
-  const scout = writeSealed(files.result, { jobId, tree: identity.tree, task: job.task, result: { status: suiteStatus, measured: { suiteTests: 3, suitePass: 3, suiteFail: 0 }, failures: [] } });
+  const scout = writeSealed(files.result, { jobId, tree: identity.tree, task: job.task, result: { status: suiteStatus, measured: { suiteTests: 3, suitePass: 3, suiteFail: 0 }, failures: [], ...(reason ? { reason } : {}) } });
   const triage = writeSealed(files.triage, { jobId, tree: identity.tree, scoutDigest: scout, outcome, verdicts: [] });
   const omegaEvent = (kind, nodeId) => ({ jobId, type: "omega", kind: `workflow.${kind}`, ...(nodeId ? { nodeId } : {}) });
   const state = {
@@ -276,6 +276,13 @@ describe("proof and local quality", () => {
     const assessed = assessRun(synthetic({ suiteStatus: "inconclusive", finalCheck: "inconclusive" }).runDir);
     assert.equal(assessed.status, "COMPLETE");
     assert.equal(assessed.quality, "NOT CLEAN");
+  });
+
+  it("shows why a job was inconclusive, as cleaned text", () => {
+    const reason = `hit its limit\n## injected | ${root}/secret`;
+    const { runDir } = synthetic({ suiteStatus: "inconclusive", finalCheck: "inconclusive", reason });
+    assert.match(buildReport(runDir), /## Inconclusive jobs\n- job-00000: hit its limit ## injected {3}<project>\/secret\n/);
+    assert.doesNotMatch(buildReport(synthetic().runDir), /## Inconclusive jobs/);
   });
 
   it("rejects duplicate or missing telemetry and an inconsistent final receipt", () => {

@@ -4,7 +4,7 @@
   "sonarProject": "cipherholdingsllc_nightwatch",
   "editable": ["src/"],
   "checks": [["npm", "test"]],
-  "checkTimeoutMs": 600000,
+  "checkTimeoutMs": 1500000,
   "examFile": "test/fixtures/exam.json",
   "fixer": {
     "command": "tirion",

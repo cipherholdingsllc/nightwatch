@@ -260,6 +260,18 @@ function findingLines(findings, controls) {
   ];
 }
 
+/** Judged by nobody, with the reason its sealed result gives. */
+function inconclusiveLines(proven) {
+  const explained = proven.filter((j) => j.triage.outcome === "inconclusive" && j.result.reason);
+  if (explained.length === 0) return [];
+  return [
+    "## Inconclusive jobs",
+    ...explained.slice(0, 20).map((j) => `- ${j.jobId}: ${clean(j.result.reason)}`),
+    ...(explained.length > 20 ? [`(${explained.length - 20} more jobs omitted)`] : []),
+    "",
+  ];
+}
+
 function gapLine({ jobId, proof, reason }) {
   const why = reason ? ` — ${clean(reason)}` : "";
   return `- ${jobId}: ${proof}${why}`;
@@ -336,6 +348,7 @@ export function buildReport(runDir, { sonarFile, revision } = {}) {
     ...repairLines(crew, identity.runId),
     ...coverageLines(assessed, proven),
     ...findingLines(findings, controls),
+    ...inconclusiveLines(proven),
     ...holdLines(unresolved, stop?.holdReason),
     ...qualityLines(lastStop, sonarStatus(sonarFile, revision)),
     ...methodLines(crew),

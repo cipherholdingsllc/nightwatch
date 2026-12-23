@@ -4,12 +4,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { it } from "node:test";
+import { SUITE_CHILD_LIMIT_MS } from "../../src/limits.mjs";
 import { createRun, journalFile, runDirectory, verifyRun } from "../../src/runner.mjs";
 import { readLines, root } from "../../src/state.mjs";
 
 const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
-const node = (...args) => spawnSync(process.execPath, args, { cwd: root, env, encoding: "utf8", timeout: 180_000 });
+// The smoke run needs the suite twice (job and final check), so this limit must outlast both, plus a minute for the rest.
+const NODE_LIMIT_MS = 2 * SUITE_CHILD_LIMIT_MS + 60_000;
+const node = (...args) => spawnSync(process.execPath, args, { cwd: root, env, encoding: "utf8", timeout: NODE_LIMIT_MS });
 
 it("smoke completes with a handoff, proofs and both control verdicts", () => {
   const result = node("src/smoke.mjs");

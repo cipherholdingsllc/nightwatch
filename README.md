@@ -101,7 +101,7 @@ npm run publish-log -- ID            # copy the logs for an outside reader; add 
 
 | Group | Source files in `src/` |
 | --- | --- |
-| Test night | `cli`, `runner`, `agents`, `worker`, `campaign`, `history`, `summarize` |
+| Test night | `cli`, `runner`, `agents`, `worker`, `suite`, `limits`, `campaign`, `history`, `summarize` |
 | Repair crew | `crew`, `crew-config`, `repair-model`, `issues`, `github`, `fixer`, `workspace`, `patch-guard`, `action-gate`, `exam` |
 | Evidence | `ledger`, `run-chain`, `graph`, `state`, `run-files`, `nightlog`, `report`, `sonar`, `publish` |
 | Tools | `shift`, `merge`, `leash`, `process`, `smoke`, `recovery` |

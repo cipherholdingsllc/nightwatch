@@ -6,6 +6,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { AgentWorkflowRunner, FileWorkflowRunStore, OmegaRuntime, ProviderRegistry, ToolRegistry } from "@future-agi/omega-core";
+import { childLimitMs } from "./limits.mjs";
 import { appendLine, readSealed, root, treeHash, writeAtomic, writeSealed } from "./state.mjs";
 
 export const POLICY_ID = "nightwatch:deterministic-policy";
@@ -30,7 +31,7 @@ const policy = {
 };
 
 /** Runs one task in a fresh bounded child and returns its single JSON result. */
-export function runChild(task, { onSpawn, timeoutMs = 120_000, signal } = {}) {
+export function runChild(task, { onSpawn, timeoutMs = childLimitMs(task), signal } = {}) {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve({ status: "inconclusive", measured: {}, failures: [], reason: "stopped" });
     // Detached so that Ctrl-C reaches only the scheduler: a worker killed first would look like a crashed task.

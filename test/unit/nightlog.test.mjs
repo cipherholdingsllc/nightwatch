@@ -107,6 +107,31 @@ test("report numbers appear only when sealed records cover the jobs", () => {
   assert.ok(found.includes("1 test job done"), "a job without a sealed record has no report count");
 });
 
+test("a job that could not be judged names its reason, cleaned", () => {
+  const input = fixture();
+  const jobs = [{ jobId: "job-00012", reason: "the test suite hit its time limit" }];
+  assert.ok(texts({ ...input, jobs }).includes("1 job could not be judged: the test suite hit its time limit"));
+  input.journal.push({ at: at(23, 3, 30), type: "job.held", jobId: "job-00013", reason: "bad\n\u001b[2J /Users/someone/secret" });
+  const held = texts(input).at(-2);
+  assert.match(held, /^1 job could not be judged: bad /);
+  assert.ok(!held.includes("\u001b") && !held.includes("someone"), held);
+});
+
+test("the night log reads the reason from the sealed result", (t) => {
+  const runDir = mkdtempSync(path.join(os.tmpdir(), "nightlog-"));
+  t.after(() => rmSync(runDir, { recursive: true, force: true }));
+  mkdirSync(path.join(runDir, "state/jobs"), { recursive: true });
+  const jobId = "job-00000";
+  const result = { status: "inconclusive", measured: {}, failures: [], reason: "the test suite hit its time limit" };
+  const scout = writeSealed(path.join(runDir, "state/jobs", `${jobId}.scout.json`), { task: { kind: "suite" }, result });
+  const triage = writeSealed(path.join(runDir, "state/jobs", `${jobId}.triage.json`), { outcome: "inconclusive", verdicts: [] });
+  const journal = path.join(runDir, "state/journal.jsonl");
+  appendLine(journal, { type: "scout.done", jobId, digest: scout });
+  appendLine(journal, { type: "triage.done", jobId, digest: triage });
+  appendLine(journal, { type: "job.done", jobId, outcome: "inconclusive" });
+  assert.match(readFileSync(writeNightLog(runDir), "utf8"), /1 job could not be judged: the test suite hit its time limit/);
+});
+
 test("a gate for another commit never prints PASSED", () => {
   const input = fixture();
   input.ledger[11] = crew(11, "gate.observed", { commit: B, status: "passed" });

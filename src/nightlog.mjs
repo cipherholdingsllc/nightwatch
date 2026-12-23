@@ -139,8 +139,17 @@ function failureText(verdicts = []) {
   return `${label} found`;
 }
 
+const unjudged = (entry) => entry.type === "job.held" || (entry.type === "job.done" && entry.outcome === "inconclusive");
+
+// A held job says why in the journal; a finished one only in its sealed result.
+function unjudgedLine(entry, byId) {
+  const reason = entry.type === "job.held" ? entry.reason : byId.get(entry.jobId)?.reason;
+  const text = "1 job could not be judged";
+  return line(entry.at, "triage", reason ? `${text}: ${reason}` : text, "stopped");
+}
+
 function triageLine(entry, byId) {
-  if (entry.type === "job.held" || (entry.type === "job.done" && entry.outcome === "inconclusive")) return [line(entry.at, "triage", "1 job could not be judged", "stopped")];
+  if (unjudged(entry)) return [unjudgedLine(entry, byId)];
   if (entry.type !== "job.done" || entry.outcome !== "failures") return [];
   return [line(entry.at, "triage", failureText(byId.get(entry.jobId)?.verdicts), "failed")];
 }
@@ -294,7 +303,7 @@ function crewLines(ledger) {
   });
 }
 
-/** Pure. `jobs` carries numbers from sealed records: { jobId, at, kind, outcome, cases, verdicts? }. */
+/** Pure. `jobs` carries numbers from sealed records: { jobId, at, kind, outcome, cases, verdicts?, reason? }. */
 export function storyLines({ journal = [], receipts = [], ledger = [], identity = null, jobs } = {}) {
   const lines = [...nightLines(journal, receipts, identity, jobs), ...crewLines(ledger)]
     .filter((entry) => !Number.isNaN(Date.parse(entry.at)))
@@ -416,7 +425,7 @@ function sealedJob(runDir, journal, done) {
   const [result, triage] = sealed;
   if (!result || !triage) return [];
   const cases = result.result?.status === "ok" ? (result.result.measured?.cases ?? 0) : 0;
-  return [{ jobId: done.jobId, at: done.at, kind: result.task?.kind, outcome: triage.outcome, cases, verdicts: triage.verdicts }];
+  return [{ jobId: done.jobId, at: done.at, kind: result.task?.kind, outcome: triage.outcome, cases, verdicts: triage.verdicts, reason: result.result?.reason }];
 }
 
 /** `known` keeps the numbers of jobs already read: a finished job never changes. */
