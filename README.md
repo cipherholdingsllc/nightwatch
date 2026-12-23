@@ -162,3 +162,7 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 ## Made with
 
 Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently. Claude Code also merged green pull requests as described above. The Devin GitHub app reviews pull requests in this repository automatically. It wrote none of the code. Its reviews of pull requests 1 to 16 listed 23 possible issues. Claude Code checked each one. Tirion fixed 21 of them, in pull requests 6, 9, 12, 16 and 17. For 14 of the 21, the code had already been merged: nine notes on pull request 1, and five on pull requests 6, 7 and 12. The other two are described under "Limits".
+
+## License
+
+NightWatch is open source under the [MIT License](LICENSE).
