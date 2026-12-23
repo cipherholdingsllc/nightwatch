@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { headOf } from "./ledger.mjs";
+import { chainProblems, headOf, readLedger } from "./ledger.mjs";
 import { writeNightLog } from "./nightlog.mjs";
 import { hasCredential, redact } from "./process.mjs";
 import { eventsFile, journalFile, ledgerPath, loadIdentity, receiptsFile, runDirectory } from "./run-files.mjs";
@@ -15,7 +15,9 @@ import { sha256 } from "./summarize.mjs";
 const ABSOLUTE_PATH = /(?:(?<![\w.~-])|(?<=\\[nrt]))\/(?:Users|home|private|var)\//;
 // Every repetition is bounded, so a long line cannot make the search slow.
 const EMAIL = /[\w+-]@[\w-]{1,63}\.[\w.-]{0,190}[A-Za-z]{2}/;
-const PARTIAL_LINE = "PARTIAL: this run has no final stop receipt\n";
+// What ends a run: of a test night, and of a repair crew alone in its own folder.
+const NIGHT_END = "final stop receipt";
+const CREW_END = "final crew.stopped record";
 
 const PROBLEMS = [
   ["a credential", (text) => hasCredential(text)],
@@ -25,8 +27,9 @@ const PROBLEMS = [
 ];
 
 // An allow-list: the store key, checkpoints, job files, sessions and clones are never named here.
-function sources(runDir) {
+function sources(runDir, crewOnly) {
   const ledger = ledgerPath(runDir);
+  if (crewOnly) return [["night.log", path.join(runDir, "night.log")], ["repairs-ledger.jsonl", ledger]];
   return [
     ["night.log", path.join(runDir, "night.log")],
     ["report.md", path.join(runDir, "public/report.md")],
@@ -38,19 +41,19 @@ function sources(runDir) {
 }
 
 /** A stopped run must be complete; an unfinished one gives what it has. */
-function collect(runDir, stopped) {
-  const listed = sources(runDir);
+function collect(listed, stopped) {
   const missing = listed.find(([, file]) => !existsSync(file));
   if (stopped && missing) throw new Error(`REFUSED: ${missing[0]} is missing`);
   return listed.filter(([, file]) => existsSync(file)).map(([name, file]) => ({ name, text: readFileSync(file, "utf8") }));
 }
 
 const CHAINED = new Set(["journal.jsonl", "receipts.jsonl"]);
+const CREW_CHAINED = new Set(["repairs-ledger.jsonl"]);
 
 // Taken from the copied text, so that the heads always belong to the published logs.
-function headsFile(files) {
+function headsFile(files, chained) {
   const rows = files
-    .filter(({ name }) => CHAINED.has(name))
+    .filter(({ name }) => chained.has(name))
     .map(({ name, text }) => {
       const last = text.split("\n").slice(0, -1).findLast(Boolean);
       return `${headOf(last ? [JSON.parse(last)] : [])}  ${name}\n`;
@@ -73,16 +76,38 @@ function write(target, files) {
   }
 }
 
+/** The records of a repair crew that ran alone. A damaged ledger is refused without quoting it. */
+function crewLedger(runDir) {
+  let records;
+  try {
+    records = readLedger(ledgerPath(runDir));
+  } catch {
+    throw new Error("REFUSED: the repair ledger is corrupt");
+  }
+  if (chainProblems(records).length > 0) throw new Error("REFUSED: the repair ledger chain is broken");
+  return records;
+}
+
+/** A test night has an identity. A crew alone has a ledger and no state/; anything else is no run. */
+function isCrewOnly(runDir) {
+  if (existsSync(path.join(runDir, "identity.json"))) return false;
+  if (existsSync(path.join(runDir, "state")) || !existsSync(ledgerPath(runDir))) throw new Error("REFUSED: no such run");
+  return true;
+}
+
 /** Returns the names of the published files. */
 export function publishRun({ runDir, target, partial = false, home = os.homedir() }) {
-  if (!existsSync(path.join(runDir, "identity.json"))) throw new Error("REFUSED: no such run");
+  const crewOnly = isCrewOnly(runDir);
   if (existsSync(target)) throw new Error("REFUSED: the published folder already exists");
-  const stopped = readLines(receiptsFile(runDir)).at(-1)?.type === "stop";
-  if (!stopped && !partial) throw new Error("REFUSED: the run has no final stop receipt; add --partial to publish it anyway");
+  const stopped = crewOnly ? crewLedger(runDir).at(-1)?.type === "crew.stopped" : readLines(receiptsFile(runDir)).at(-1)?.type === "stop";
+  const end = crewOnly ? CREW_END : NIGHT_END;
+  if (!stopped && !partial) throw new Error(`REFUSED: the run has no ${end}; add --partial to publish it anyway`);
   writeNightLog(runDir);
-  const files = collect(runDir, stopped).map((file) => (!stopped && file.name === "night.log" ? { ...file, text: PARTIAL_LINE + file.text } : file));
+  const mark = (file) => (!stopped && file.name === "night.log" ? { ...file, text: `PARTIAL: this run has no ${end}\n${file.text}` } : file);
+  const files = collect(sources(runDir, crewOnly), stopped).map(mark);
   for (const file of files) scan(file, home);
-  const all = loadIdentity(runDir).chained === true ? [...files, headsFile(files)] : files;
+  const chained = crewOnly ? CREW_CHAINED : loadIdentity(runDir).chained === true && CHAINED;
+  const all = chained ? [...files, headsFile(files, chained)] : files;
   write(target, all);
   return [...all.map((file) => file.name), "SHA256SUMS"];
 }

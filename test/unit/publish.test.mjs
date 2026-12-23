@@ -66,6 +66,86 @@ test("adds the repair ledger when there is one", (t) => {
   assert.ok(existsSync(path.join(options.target, "repairs-ledger.jsonl")));
 });
 
+// A repair crew started alone: a ledger and a night.log, no identity.json and no state/.
+function crewSetup(t, { stopped = true, issue = { file: "src/x.mjs", message: "unused" } } = {}) {
+  const base = mkdtempSync(path.join(os.tmpdir(), "publish-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const runDir = path.join(base, "crew-1");
+  const ledger = path.join(runDir, "repairs/ledger.jsonl");
+  mkdirSync(path.join(runDir, "repairs"), { recursive: true });
+  writeFileSync(path.join(runDir, "night.log"), "a line nobody recorded\n");
+  appendRecord(ledger, { type: "crew.started", segment: 1 });
+  appendRecord(ledger, { type: "repair.picked", repairId: "r1", issue });
+  if (stopped) appendRecord(ledger, { type: "crew.stopped", segment: 1 });
+  return { runDir, ledger, target: path.join(base, "published/crew-1"), home: HOME };
+}
+
+const published = (options, name) => readFileSync(path.join(options.target, name), "utf8");
+
+test("publishes a finished run of the repair crew alone, with a computed log and the ledger head", (t) => {
+  const options = crewSetup(t);
+  assert.deepEqual(publishRun(options), ["night.log", "repairs-ledger.jsonl", "HEADS", "SHA256SUMS"]);
+  assert.deepEqual(listed(options.target), ["HEADS", "SHA256SUMS", "night.log", "repairs-ledger.jsonl"].sort(byName));
+  assert.match(published(options, "night.log"), /^NIGHTWATCH {2}crew-1\n[^]*chose a small one/);
+  assert.doesNotMatch(published(options, "night.log"), /nobody recorded/);
+  assert.equal(published(options, "repairs-ledger.jsonl"), readFileSync(options.ledger, "utf8"));
+  const head = JSON.parse(published(options, "repairs-ledger.jsonl").trim().split("\n").at(-1)).hash;
+  assert.equal(published(options, "HEADS"), `${head}  repairs-ledger.jsonl\n`);
+  for (const name of ["night.log", "repairs-ledger.jsonl", "HEADS"]) {
+    assert.ok(published(options, "SHA256SUMS").includes(`${sha256(published(options, name))}  ${name}\n`), name);
+  }
+});
+
+test("an unfinished run of the crew alone needs --partial and says so first", (t) => {
+  const options = crewSetup(t, { stopped: false });
+  assert.throws(() => publishRun(options), /^Error: REFUSED: the run has no final crew.stopped record/);
+  assert.ok(!existsSync(options.target));
+  publishRun({ ...options, partial: true });
+  assert.match(published(options, "night.log"), /^PARTIAL: this run has no final crew.stopped record\n/);
+});
+
+test("refuses a broken or corrupt ledger without repeating it", (t) => {
+  const damages = [
+    [(text) => text.replace("unused", "changed-text"), "REFUSED: the repair ledger chain is broken"],
+    [(text) => `changed-text\n${text}`, "REFUSED: the repair ledger is corrupt"],
+  ];
+  for (const [damage, message] of damages) {
+    const options = crewSetup(t);
+    writeFileSync(options.ledger, damage(readFileSync(options.ledger, "utf8")));
+    assert.throws(() => publishRun({ ...options, partial: true }), { message });
+    assert.ok(!existsSync(options.target));
+  }
+});
+
+test("refuses a credential in the ledger of the crew alone, without repeating it", (t) => {
+  const secret = ["ghp", "a".repeat(24)].join("_");
+  const options = crewSetup(t, { issue: { file: "src/x.mjs", message: secret } });
+  assert.throws(() => publishRun(options), { message: "REFUSED: repairs-ledger.jsonl contains a credential" });
+  assert.ok(!existsSync(options.target));
+});
+
+test("a folder with neither identity nor ledger, or with state/ but no identity, is no run", (t) => {
+  const bare = crewSetup(t);
+  rmSync(bare.ledger);
+  const damaged = crewSetup(t);
+  mkdirSync(path.join(damaged.runDir, "state"));
+  for (const options of [bare, damaged]) assert.throws(() => publishRun(options), { message: "REFUSED: no such run" });
+});
+
+test("a chained night with a crew keeps the ledger in its place and out of HEADS", (t) => {
+  const options = setup(t);
+  writeFileSync(path.join(options.runDir, "identity.json"), JSON.stringify({ runId: "run-1", config: { durationMs: 60_000, maxJobs: 0 }, chained: true }));
+  for (const name of ["journal.jsonl", "receipts.jsonl"]) rmSync(path.join(options.runDir, "state", name));
+  const records = openRecords(options.runDir, { chained: true });
+  records.record({ type: "job.start", jobId: "job-00000" });
+  records.receipt({ type: "stop", segment: 1, elapsedMs: 1, status: "PARTIAL" });
+  mkdirSync(path.join(options.runDir, "repairs"));
+  appendRecord(path.join(options.runDir, "repairs/ledger.jsonl"), { type: "crew.started", segment: 1 });
+  const names = ["night.log", "report.md", "journal.jsonl", "receipts.jsonl", "events.jsonl", "repairs-ledger.jsonl", "HEADS", "SHA256SUMS"];
+  assert.deepEqual(publishRun(options), names);
+  assert.doesNotMatch(published(options, "HEADS"), /ledger/);
+});
+
 test("an unfinished run needs --partial and says so first", (t) => {
   const options = setup(t, { stopped: false });
   assert.throws(() => publishRun(options), /no final stop receipt/);

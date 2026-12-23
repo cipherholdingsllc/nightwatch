@@ -94,6 +94,8 @@ npm run merge -- ID NUMBER           # a person at a terminal merges one ready p
 npm run publish-log -- ID            # copy the logs for an outside reader; add --partial for an unfinished run
 ```
 
+`publish-log` also works for a run of the repair crew alone.
+
 A file given to `npm run summarize` or `--sonar` must lie in the folder the command runs in.
 
 - **COMPLETE**: the test night reached its time target and ran the final test suite.
