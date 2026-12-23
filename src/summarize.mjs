@@ -61,12 +61,13 @@ function readDiagnostics(lines, start, problems) {
       continue;
     }
     block = undefined;
-    const pair = /^\s*([\w-]+):\s*(.*)$/.exec(line);
-    if (!pair || depth !== indent) continue;
-    if (/^[|>]-?$/.test(pair[2])) {
+    const pair = /^\s*([\w-]+):(.*)$/s.exec(line);
+    const value = pair?.[2].trimStart();
+    if (!pair || /[\r\u2028\u2029]/.test(value) || depth !== indent) continue;
+    if (/^[|>]-?$/.test(value)) {
       block = pair[1];
       data[block] = [];
-    } else data[pair[1]] = unquote(pair[2]);
+    } else data[pair[1]] = unquote(value);
   }
   problems.push("unterminated diagnostic block");
   return { next: lines.length, data };
