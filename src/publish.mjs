@@ -40,26 +40,32 @@ function sources(runDir, crewOnly) {
   ];
 }
 
-// A crash while appending leaves a half last line. Only an unfinished run may have one, and it is left out.
-function wholeLines(name, text, stopped) {
+// A crash while appending leaves a half last line, also in a finished run. Only --partial leaves it out.
+function wholeLines(name, text, partial) {
   const length = name.endsWith(".jsonl") ? text.lastIndexOf("\n") + 1 : text.length;
   if (length === text.length) return { name, text };
-  if (stopped) throw new Error(`REFUSED: ${name} ends in a half-written line`);
+  if (!partial) throw new Error(`REFUSED: ${name} ends in a half-written line; --partial leaves the line out`);
   return { name, text: text.slice(0, length), cut: true };
 }
 
+const readPresent = (listed, partial) =>
+  listed.filter(([, file]) => existsSync(file)).map(([name, file]) => wholeLines(name, readFileSync(file, "utf8"), partial));
+
 /** A stopped run must be complete; an unfinished one gives what it has. */
-function collect(listed, stopped) {
+function collect(listed, stopped, partial) {
   const missing = listed.find(([, file]) => !existsSync(file));
   if (stopped && missing) throw new Error(`REFUSED: ${missing[0]} is missing`);
-  return listed.filter(([, file]) => existsSync(file)).map(([name, file]) => wholeLines(name, readFileSync(file, "utf8"), stopped));
+  return readPresent(listed, partial);
 }
 
-/** The first line of an unfinished run's log; it names the files that were cut, never what was cut off. */
-function partialLine(files, end) {
+/** The first line of an incomplete log; it names the files that were cut, never what was cut off. */
+function partialLine(files, stopped, end) {
   const cut = files.filter((file) => file.cut).map((file) => file.name);
-  const note = cut.length > 0 ? `; a half-written last line was left out of ${cut.join(", ")}` : "";
-  return `PARTIAL: this run has no ${end}${note}\n`;
+  const reasons = [
+    ...(stopped ? [] : [`this run has no ${end}`]),
+    ...(cut.length > 0 ? [`a half-written last line was left out of ${cut.join(", ")}`] : []),
+  ];
+  return reasons.length > 0 ? `PARTIAL: ${reasons.join("; ")}\n` : "";
 }
 
 const CHAINED = new Set(["journal.jsonl", "receipts.jsonl"]);
@@ -116,10 +122,13 @@ export function publishRun({ runDir, target, partial = false, home = os.homedir(
   if (existsSync(target)) throw new Error("REFUSED: the published folder already exists");
   const stopped = crewOnly ? crewLedger(runDir).at(-1)?.type === "crew.stopped" : readLines(receiptsFile(runDir)).at(-1)?.type === "stop";
   const end = crewOnly ? CREW_END : NIGHT_END;
+  const listed = sources(runDir, crewOnly);
+  // A half line is reported first, and before anything is written into the run.
+  if (!partial) readPresent(listed, partial);
   if (!stopped && !partial) throw new Error(`REFUSED: the run has no ${end}; add --partial to publish it anyway`);
   writeNightLog(runDir);
-  const collected = collect(sources(runDir, crewOnly), stopped);
-  const mark = (file) => (!stopped && file.name === "night.log" ? { ...file, text: `${partialLine(collected, end)}${file.text}` } : file);
+  const collected = collect(listed, stopped, partial);
+  const mark = (file) => (file.name === "night.log" ? { ...file, text: `${partialLine(collected, stopped, end)}${file.text}` } : file);
   const files = collected.map(mark);
   for (const file of files) scan(file, home);
   const chained = crewOnly ? CREW_CHAINED : loadIdentity(runDir).chained === true && CHAINED;

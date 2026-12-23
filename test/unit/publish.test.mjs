@@ -96,14 +96,6 @@ test("publishes a finished run of the repair crew alone, with a computed log and
   }
 });
 
-test("an unfinished run of the crew alone needs --partial and says so first", (t) => {
-  const options = crewSetup(t, { stopped: false });
-  assert.throws(() => publishRun(options), /^Error: REFUSED: the run has no final crew.stopped record/);
-  assert.ok(!existsSync(options.target));
-  publishRun({ ...options, partial: true });
-  assert.match(published(options, "night.log"), /^PARTIAL: this run has no final crew.stopped record\n/);
-});
-
 test("refuses a broken or corrupt ledger without repeating it", (t) => {
   const damages = [
     [(text) => text.replace("unused", "changed-text"), "REFUSED: the repair ledger chain is broken"],
@@ -146,14 +138,6 @@ test("a chained night with a crew keeps the ledger in its place and out of HEADS
   assert.doesNotMatch(published(options, "HEADS"), /ledger/);
 });
 
-test("an unfinished run needs --partial and says so first", (t) => {
-  const options = setup(t, { stopped: false });
-  assert.throws(() => publishRun(options), /no final stop receipt/);
-  assert.ok(!existsSync(options.target));
-  publishRun({ ...options, partial: true });
-  assert.match(readFileSync(path.join(options.target, "night.log"), "utf8"), /^PARTIAL/);
-});
-
 const HALF = '{"type":"cut-off-marker';
 
 // Every published .jsonl line parses, and SHA256SUMS fits every file.
@@ -167,20 +151,6 @@ function assertWhole(options) {
     assert.ok(published(options, "SHA256SUMS").includes(`${sha256(published(options, name))}  ${name}\n`), name);
   }
 }
-
-test("leaves a half last line of an unfinished crew ledger out and says so", (t) => {
-  const options = crewSetup(t, { stopped: false });
-  const complete = readFileSync(options.ledger, "utf8");
-  appendFileSync(options.ledger, HALF);
-  const before = readFileSync(options.ledger);
-  publishRun({ ...options, partial: true });
-  assertWhole(options);
-  assert.equal(published(options, "repairs-ledger.jsonl"), complete);
-  const [first] = published(options, "night.log").split("\n");
-  assert.equal(first, "PARTIAL: this run has no final crew.stopped record; a half-written last line was left out of repairs-ledger.jsonl");
-  assert.doesNotMatch(published(options, "night.log"), /cut-off-marker/);
-  assert.deepEqual(readFileSync(options.ledger), before);
-});
 
 test("leaves a half last line of an unfinished chained night journal out and says so", (t) => {
   const options = setup(t, { stopped: false });
@@ -203,20 +173,90 @@ test("leaves a half last line of an unfinished chained night journal out and say
   assert.deepEqual(readFileSync(journal), before);
 });
 
-test("refuses a finished run with a half line, naming the file", (t) => {
-  const night = setup(t);
-  const crew = crewSetup(t);
-  const cases = [
-    [night, path.join(night.runDir, "state/journal.jsonl"), "journal.jsonl"],
-    [crew, crew.ledger, "repairs-ledger.jsonl"],
-  ];
-  for (const [options, file, name] of cases) {
-    appendFileSync(file, HALF);
-    for (const partial of [false, true]) {
-      assert.throws(() => publishRun({ ...options, partial }), { message: `REFUSED: ${name} ends in a half-written line` });
-    }
-    assert.ok(!existsSync(options.target), name);
+const NO_STOP = "REFUSED: the run has no final stop receipt; add --partial to publish it anyway";
+const NO_CREW_STOP = "REFUSED: the run has no final crew.stopped record; add --partial to publish it anyway";
+const halfRefused = (name) => `REFUSED: ${name} ends in a half-written line; --partial leaves the line out`;
+const leftOut = (name) => `PARTIAL: a half-written last line was left out of ${name}`;
+// The header that writeNightLog puts first: a log without a PARTIAL line starts with it.
+const header = (runId) => `NIGHTWATCH  ${runId}`;
+
+// A night whose crew has a ledger too.
+function nightWithCrew(t, { stopped }) {
+  const options = setup(t, { stopped });
+  const ledger = path.join(options.runDir, "repairs/ledger.jsonl");
+  mkdirSync(path.dirname(ledger));
+  appendRecord(ledger, { type: "crew.started", segment: 1 });
+  return { ...options, ledger };
+}
+
+const UNFINISHED = "PARTIAL: this run has no final stop receipt";
+const CREW_UNFINISHED = "PARTIAL: this run has no final crew.stopped record";
+const CUT = "; a half-written last line was left out of ";
+const LEDGER = "repairs-ledger.jsonl";
+
+// Each row: run, finished, half line, --partial, then the refusal or the first line of night.log.
+// `name` is the file of a night that gets the half line; a crew alone has only its ledger.
+const table = (name) => [
+  ["night", true, true, false, { refused: halfRefused(name) }],
+  ["night", true, true, true, { first: leftOut(name) }],
+  ["night", true, false, false, { first: header("run-1") }],
+  ["night", true, false, true, { first: header("run-1") }],
+  ["night", false, true, false, { refused: halfRefused(name) }],
+  ["night", false, true, true, { first: `${UNFINISHED}${CUT}${name}` }],
+  ["night", false, false, false, { refused: NO_STOP }],
+  ["night", false, false, true, { first: UNFINISHED }],
+  ["crew", true, true, false, { refused: halfRefused(LEDGER) }],
+  ["crew", true, true, true, { first: leftOut(LEDGER) }],
+  ["crew", true, false, false, { first: header("crew-1") }],
+  ["crew", true, false, true, { first: header("crew-1") }],
+  ["crew", false, true, false, { refused: halfRefused(LEDGER) }],
+  ["crew", false, true, true, { first: `${CREW_UNFINISHED}${CUT}${LEDGER}` }],
+  ["crew", false, false, false, { refused: NO_CREW_STOP }],
+  ["crew", false, false, true, { first: CREW_UNFINISHED }],
+];
+
+function checkRow(options, file, { half, partial, expected, label }) {
+  const complete = readFileSync(file, "utf8");
+  if (half) appendFileSync(file, HALF);
+  const before = readFileSync(file);
+  if (expected.refused) {
+    assert.throws(() => publishRun({ ...options, partial }), { message: expected.refused }, label);
+    assert.ok(!existsSync(options.target), label);
+  } else {
+    const names = publishRun({ ...options, partial });
+    assertWhole(options);
+    assert.equal(published(options, "night.log").split("\n")[0], expected.first, label);
+    assert.doesNotMatch(published(options, "night.log"), /cut-off-marker/, label);
+    const name = file.endsWith("ledger.jsonl") ? "repairs-ledger.jsonl" : path.basename(file);
+    assert.ok(names.includes(name), label);
+    assert.equal(published(options, name), complete, label);
   }
+  assert.deepEqual(readFileSync(file), before, label);
+}
+
+const NIGHT_FILES = [
+  [LEDGER, (options) => options.ledger],
+  ["journal.jsonl", (options) => path.join(options.runDir, "state/journal.jsonl")],
+];
+
+for (const [name, nightFile] of NIGHT_FILES) {
+  test(`a night (half line in ${name}) and a crew alone: finished or not, half line or not, --partial or not`, (t) => {
+    for (const [run, stopped, half, partial, expected] of table(name)) {
+      const night = run === "night";
+      const options = night ? nightWithCrew(t, { stopped }) : crewSetup(t, { stopped });
+      const file = night ? nightFile(options) : options.ledger;
+      checkRow(options, file, { half, partial, expected, label: JSON.stringify({ run, stopped, half, partial }) });
+    }
+  });
+}
+
+test("a finished run must have all its files, also with --partial", (t) => {
+  const options = setup(t);
+  rmSync(path.join(options.runDir, "state/events.jsonl"));
+  for (const partial of [false, true]) {
+    assert.throws(() => publishRun({ ...options, partial }), { message: "REFUSED: events.jsonl is missing" });
+  }
+  assert.ok(!existsSync(options.target));
 });
 
 test("refuses private text, naming the file and the kind but not the text", (t) => {

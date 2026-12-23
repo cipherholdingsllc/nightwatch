@@ -91,7 +91,7 @@ npm run report -- --run ID           # recompute and print the morning report
 npm run crew -- status ID            # where each repair stands
 npm run crew -- trace ID REPAIR      # the records that led to one repair's result
 npm run merge -- ID NUMBER           # a person at a terminal merges one ready pull request
-npm run publish-log -- ID            # copy the logs for an outside reader; add --partial for an unfinished run
+npm run publish-log -- ID            # copy the logs for an outside reader; add --partial for an unfinished run or a half-written last line
 ```
 
 `publish-log` also works for a run of the repair crew alone.
