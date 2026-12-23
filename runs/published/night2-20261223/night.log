@@ -1,0 +1,43 @@
+NIGHTWATCH  night2-20261223
+every line below is computed from saved records; see journal and ledger
+2026-12-23
+  03:36  system     night shift started, planned for 6 h 5 min
+  03:36  picker     chose a small one: Prefer `Number.parseInt` over `parseInt`. (src/campaign.mjs line 17)
+  03:36  fixer      Tirion is fixing it
+  03:36  fixer      Tirion finished: 1 file, +1 -1 lines, 12 seconds
+  03:40  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  03:40  github     pull request 2 opened
+  03:40  sonarqube  waiting for the quality gate
+  03:41  sonarqube  quality gate: PASSED
+  03:41  system     ready for a person to merge
+  03:41  picker     chose a small one: Prefer `Number.parseInt` over `parseInt`. (src/summarize.mjs line 141)
+  03:41  fixer      Tirion is fixing it
+  03:41  fixer      Tirion finished: 1 file, +1 -1 lines, 8 seconds
+  03:44  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  03:44  github     pull request 3 opened
+  03:44  sonarqube  waiting for the quality gate
+  03:45  sonarqube  quality gate: PASSED
+  03:45  system     ready for a person to merge
+  03:45  picker     chose a small one: Simplify this regular expression to reduce its runtime, as it h (src/summarize.mjs line 14)
+  03:45  fixer      Tirion is fixing it
+  03:45  fixer      Tirion finished: 1 file, +1 -1 lines, 18 seconds
+  03:50  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  03:50  github     pull request 5 opened
+  03:50  sonarqube  waiting for the quality gate
+  03:51  sonarqube  quality gate: FAILED, trying once more
+  03:51  fixer      Tirion is fixing it
+  03:51  fixer      Tirion finished: 1 file, +1 -1 lines, 13 seconds
+  03:55  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  03:55  github     new try sent to pull request 5
+  03:55  sonarqube  waiting for the quality gate
+  03:56  sonarqube  quality gate: PASSED
+  03:56  system     ready for a person to merge
+  03:59  scout      24 test jobs done, 1,760 random reports checked
+  04:59  scout      59 test jobs done, 4,240 random reports checked
+  05:59  triage     failure found, but it comes and goes
+  05:59  scout      59 test jobs done, 4,240 random reports checked
+  06:59  scout      60 test jobs done, 4,320 random reports checked
+  07:59  scout      60 test jobs done, 4,320 random reports checked
+  08:59  scout      59 test jobs done, 4,240 random reports checked
+  09:42  scout      40 test jobs done, 2,800 random reports checked
+  09:42  system     shift finished: COMPLETE
