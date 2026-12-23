@@ -47,6 +47,32 @@ describe("TAP", () => {
     assert.deepEqual(summary.groups[0].frames, ["TestContext.<anonymous> test/math.test.js"]);
   });
 
+  it("reads unusual diagnostic lines, and a very long one quickly", () => {
+    const errorType = (line) =>
+      summarize(`not ok 1 - t\n  ---\n  name: Before\n${line}\n  ...\n1..1\n`).groups[0].errorType;
+    // "Before" means the line was not read; "Error" means it was read with an empty value.
+    const cases = [
+      ["  name:\tTabbed\t", "Tabbed"],
+      ["  name:    Two  words  ", "Two  words"],
+      ["  name:NoSpace", "NoSpace"],
+      ["  name:", "Error"],
+      ["  name: \t   ", "Error"],
+      ["  name: outer: inner", "outer: inner"],
+      ["  name: \r\u2028\u2029Leading", "Leading"],
+      ["  name: \u2028", "Error"],
+      ["  name: a\rb", "Before"],
+      ["  name: a\u2028b", "Before"],
+      ["  name: a\u2029", "Before"],
+    ];
+    for (const [line, expected] of cases) assert.equal(errorType(line), expected, JSON.stringify(line));
+
+    // The "x" matters: with only whitespace before the \u2028 the line matches at once and was never slow.
+    const long = `  name:${" ".repeat(50_000)}x\u2028`;
+    const started = performance.now();
+    assert.equal(errorType(long), "Before");
+    assert.ok(performance.now() - started < 1000);
+  });
+
   it("flags a missing or wrong plan", () => {
     assert.equal(summarize("ok 1 - a\n").status, "malformed");
     assert.equal(summarize("ok 1 - a\n1..2\n").status, "malformed");
