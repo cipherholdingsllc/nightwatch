@@ -11,7 +11,7 @@ export function normalizeMessage(message) {
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>")
     .replace(/0x[0-9a-f]+/gi, "<hex>")
     .replace(/(?:file:\/\/)?(?:\/[\w.@~+-]+){2,}/g, (p) => `<path>/${p.slice(p.lastIndexOf("/") + 1)}`)
-    .replace(/\d+(\.\d+)?\s?(ms|s|seconds)\b/g, "<duration>")
+    .replace(/(?<!\d)\d+(\.\d+)?\s?(ms|s|seconds)\b/g, "<duration>")
     .replace(/\d+/g, "<n>")
     .replace(/\s+/g, " ")
     .trim()
