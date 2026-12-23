@@ -18,18 +18,44 @@ export function normalizeMessage(message) {
     .slice(0, 300);
 }
 
-// Splits `at name (location:line:column)` or `at location:line:column` without a backtracking-prone pattern.
-function parseFrame(line) {
-  const trimmed = line.trim();
+const LINE_BREAK = /[\r\u2028\u2029]/;
+
+// A name made of white space is one character: the last one at or after `from` that is not a line break
+// and still leaves at least one more white-space character before the "(".
+function blankName(beforeBracket, from) {
+  for (let i = beforeBracket.length - 2; i >= from; i -= 1) {
+    if (!LINE_BREAK.test(beforeBracket[i])) return beforeBracket[i];
+  }
+  return undefined;
+}
+
+// Splits `at name (location:line:column)` or `at location:line:column` in linear time.
+// White-space-only names and a name "at" are deliberate: grouping depends on them.
+export function parseFrame(line) {
+  const trimmed = line.trimEnd();
   const body = trimmed.endsWith(")") ? trimmed.slice(0, -1) : trimmed;
   const position = body.split(/[\s()]/).pop();
-  const location = /^(.+):\d+:\d+$/.exec(position)?.[1];
+  const parts = position.split(":");
+  if (parts.length < 3 || !parts.slice(-2).every((part) => /^\d+$/.test(part))) return null;
+  const location = parts.slice(0, -2).join(":");
   if (!location) return null;
-  const prefix = body.slice(0, -position.length);
-  if (prefix === "" || /^at\s+$/.test(prefix)) return { name: undefined, location };
-  if (!/\s\($/.test(prefix)) return null;
-  const name = prefix.slice(0, -1).trimEnd().replace(/^at\s+/, "");
-  return name === "" || /[\r\u2028\u2029]/.test(name) ? null : { name, location };
+
+  const prefix = body.slice(0, body.length - position.length);
+  if (!prefix.endsWith("(")) {
+    const word = prefix.trim();
+    return word === "" || (word === "at" && /\s$/.test(prefix)) ? { name: undefined, location } : null;
+  }
+  const beforeBracket = prefix.slice(0, -1);
+  if (!/\s$/.test(beforeBracket)) return null;
+  const words = beforeBracket.trim();
+  let name;
+  if (words === "") name = blankName(beforeBracket, 0);
+  else if (words === "at") {
+    // "at" plus at least one white space comes before the blank name; without room for both, "at" is the name.
+    const indent = beforeBracket.length - beforeBracket.trimStart().length;
+    name = blankName(beforeBracket, indent + "at ".length) ?? words;
+  } else name = /^at\s/.test(words) ? words.slice(2).trimStart() : words;
+  return name === undefined || LINE_BREAK.test(name) ? null : { name, location };
 }
 
 // Project frames only: runtime internals and dependencies are dropped, as are line/column numbers.

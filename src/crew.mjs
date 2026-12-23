@@ -317,8 +317,18 @@ function pullText(ctx, repairId, commit) {
 
 async function openOrAdopt(ctx, repairId, commit) {
   const branch = branchOf(ctx, repairId);
-  const found = await ctx.github.findPull(branch);
-  if (found) return found;
+  // Each turn looks for this repair's own pull request first: adopting one is always allowed, and
+  // after a wait it may exist, so that no second one is opened.
+  for (;;) {
+    ensureRunning(ctx);
+    const found = await ctx.github.findPull(branch);
+    if (found) return found;
+    const blocked = await pullBlock(ctx);
+    ensureRunning(ctx);
+    if (!blocked) break;
+    await noteIdle(ctx, "crew.waiting", { reason: blocked.reason });
+    await idle(ctx, blocked.ms);
+  }
   const { repository } = ctx.config;
   const action = { kind: "open-pull-request", repository, branch, commit, undo: "close the pull request", evidence: [`ledger head ${headOf(readLedger(ctx.ledger))}`] };
   const { verdict, reasons } = decide(action, ctx.config);
@@ -363,8 +373,12 @@ async function observeStep(ctx, flight, state) {
   const { repairId } = flight;
   const { commit } = state;
   const { gatePollMs, maxGateWaitMs } = ctx.config.limits;
-  // Counted from the recorded push, so restarts do not extend the wait.
-  const since = Date.parse(lastOf(readLedger(ctx.ledger), repairId, "branch.pushed").at);
+  // Counted from the later of this commit's recorded push and pull request, so that a wait for a free
+  // place does not use up the limit. Only recorded times count, so restarts do not extend the wait.
+  const records = readLedger(ctx.ledger);
+  const ofCommit = (type) => lastOf(records, repairId, type, (r) => r.commit === commit);
+  // A later round updates the open pull request, so its commit has only the push.
+  const since = Math.max(...[ofCommit("branch.pushed"), ofCommit("pull.opened")].filter(Boolean).map((r) => Date.parse(r.at)));
   for (;;) {
     ensureRunning(ctx);
     const gate = await readGate(ctx, commit);
@@ -630,6 +644,8 @@ async function nextRepair(ctx) {
   const blocked = await pullBlock(ctx);
   ensureNotAborted(ctx);
   if (blocked) return waitAfter(ctx, "crew.waiting", { reason: blocked.reason }, blocked.ms);
+  // The count can be slow: the deadline may have passed meanwhile.
+  ensureRunning(ctx);
   const found = await lookForIssue(ctx);
   ensureNotAborted(ctx);
   if (found.chosen) return candidateOf(ctx, found);

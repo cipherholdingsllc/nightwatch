@@ -389,6 +389,121 @@ test("an abort ends the wait at the limit", async (t) => {
   assert.deepEqual(repairs, []);
 });
 
+test("no scan starts when the pull requests are counted only after the deadline", async (t) => {
+  const world = makeWorld(t);
+  world.openPulls = () => {
+    world.clock += 100;
+    return 0;
+  };
+  const deps = depsFor(world);
+  let scans = 0;
+  deps.fetchIssues = async () => {
+    scans += 1;
+    return { source: "sonarqube-api", issues: world.issues, note: "" };
+  };
+  const { status, repairs } = await run(world, { deps, untilMs: world.clock + 50 });
+  assert.equal(status, "time is up");
+  assert.equal(scans, 0);
+  assert.deepEqual(repairs, []);
+});
+
+test("a limit reached or unreadable during a repair delays its pull request", async (t) => {
+  const cases = [
+    { openPulls: counts(0, 2, 2, 1), ms: [60_000, 60_000], reason: /2 pull requests are open/ },
+    { openPulls: counts(0, new Error("GitHub: down"), 0), ms: [CONFIG.limits.scanEveryMs], reason: /cannot be counted: GitHub: down/ },
+  ];
+  for (const { openPulls, ms, reason } of cases) {
+    const world = makeWorld(t, { openPulls });
+    const waits = [];
+    const { repairs } = await run(world, { deps: timed(world, waits) });
+    assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+    assert.deepEqual(waits, ms.map((each) => ({ ms: each, picked: 1 })));
+    assert.equal(ofType(world, "crew.waiting").length, 1);
+    assert.match(ofType(world, "crew.waiting")[0].reason, reason);
+    assert.equal(count(world, "openPull"), 1);
+    assertSound(world, "ready");
+  }
+});
+
+test("a stop while waiting to open a pull request leaves the repair for a resumed crew", async (t) => {
+  for (const stop of ["time is up", "stopped by signal"]) {
+    const world = makeWorld(t, { openPulls: counts(0, 2) });
+    const controller = new AbortController();
+    const deps = depsFor(world);
+    if (stop === "stopped by signal") deps.sleep = async () => controller.abort();
+    const first = await run(world, { deps, signal: controller.signal, untilMs: world.clock + 30_000 });
+    assert.equal(first.status, stop);
+    assert.equal(ofType(world, "repair.closed").length, 0, stop);
+    assert.equal(count(world, "openPull"), 0, stop);
+    world.openPulls = 0;
+    const second = await run(world);
+    assert.equal(second.repairs[0].outcome, "ready", second.repairs[0].reason);
+    assert.equal(count(world, "openPull"), 1, stop);
+    assertSound(world, "ready");
+  }
+});
+
+test("a pull request that appears during the wait is adopted at the limit", async (t) => {
+  const world = makeWorld(t, { openPulls: counts(0, 2) });
+  const deps = depsFor(world);
+  deps.sleep = async () => {
+    world.pulls.set(branches(world)[0], { number: 7, url: "https://github.com/owner/name/pull/7" });
+  };
+  const { repairs } = await run(world, { deps });
+  assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+  assert.equal(count(world, "openPull"), 0);
+  assertSound(world, "ready");
+});
+
+/** Dependencies whose verdicts come in turn, the last one repeating. */
+function judged(world, ...statuses) {
+  const deps = depsFor(world);
+  const next = counts(...statuses);
+  deps.createGitHub = () => ({ ...fakeGitHub(world)(), gate: async () => ({ status: next(), checkId: 1, title: "Quality Gate" }) });
+  return deps;
+}
+
+/** How long after the recorded pull request the repair was closed. */
+const heldAfter = (world) => Date.parse(ofType(world, "repair.closed")[0].at) - Date.parse(ofType(world, "pull.opened")[0].at);
+
+test("a wait for a free place does not use up the time for the verdict", async (t) => {
+  const world = makeWorld(t, { openPulls: counts(0, 2, 0) });
+  const { repairs } = await run(world, { deps: judged(world, "pending", "passed") });
+  assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+  const waited = Date.parse(ofType(world, "pull.opened")[0].at) - Date.parse(ofType(world, "branch.pushed")[0].at);
+  assert.ok(waited > CONFIG.limits.maxGateWaitMs);
+  assert.equal(ofType(world, "gate.pending").length, 1);
+  assertSound(world, "ready");
+});
+
+test("without a wait for a place the verdict has the whole limit and no more", async (t) => {
+  const world = makeWorld(t, { verdicts: ["pending"] });
+  const { repairs } = await run(world);
+  assert.equal(repairs[0].reason, "no SonarQube verdict in time");
+  assert.equal(heldAfter(world), CONFIG.limits.maxGateWaitMs);
+  assertSound(world, "held");
+});
+
+test("a restart during the wait for the verdict does not extend the limit", async (t) => {
+  const controller = new AbortController();
+  const world = makeWorld(t, { verdicts: ["pending"], openPulls: counts(0, 2, 0) });
+  const deps = depsFor(world);
+  let polls = 0;
+  deps.sleep = async (ms) => {
+    world.clock += ms;
+    if (ms === CONFIG.limits.gatePollMs && ++polls === 4) controller.abort();
+  };
+  const first = await run(world, { deps, signal: controller.signal });
+  assert.equal(first.status, "stopped by signal");
+  assert.equal(ofType(world, "repair.closed").length, 0);
+  world.clock += 300;
+  const { repairs } = await run(world);
+  assert.equal(repairs[0].reason, "no SonarQube verdict in time");
+  assert.equal(heldAfter(world), CONFIG.limits.maxGateWaitMs);
+  assert.equal(ofType(world, "pull.opened").length, 1);
+  assertSound(world, "held");
+});
+
 test("an abort leaves the attempt open and a restart repeats it", async (t) => {
   const controller = new AbortController();
   const world = makeWorld(t, { interrupt: true, onFix: () => controller.abort() });
