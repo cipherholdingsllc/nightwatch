@@ -14,7 +14,7 @@ export function prng(seed) {
   };
 }
 
-export const seedFrom = (...parts) => parseInt(sha256(parts.join("/")).slice(0, 8), 16);
+export const seedFrom = (...parts) => Number.parseInt(sha256(parts.join("/")).slice(0, 8), 16);
 
 export const TIMEZONES = ["UTC", "America/St_Johns", "Asia/Kathmandu", "Pacific/Chatham", "America/Los_Angeles"];
 export const MUTATIONS = ["none", "none", "none", "truncate", "garbage", "nul", "unbalance"];
