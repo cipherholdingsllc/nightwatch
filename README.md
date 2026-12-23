@@ -1,34 +1,132 @@
 # NightWatch
 
-A private, local test campaign for the bundled TAP and JUnit summarizer. Two Omega agents (Scout and Triage) run under a fixed local policy. No language model is called, no code is edited, and no network access is needed to run it.
+NightWatch fixes your code overnight, and proves every fix.
 
-Requires Node 24 or later and the dependencies already listed in `package.json`.
+At night, two agents called Scout and Triage test the project and check any failure again before they report it. A repair crew of Picker, Fixer and Gatekeeper takes small SonarQube issues and turns them into pull requests. In the morning a person reads the results and decides what to merge.
 
-## Commands
+## How one repair works
+
+1. Picker chooses a small, safe SonarQube issue.
+2. Fixer has Tirion change the code in a throwaway clone. Every attempt gets its own folder.
+3. A patch guard looks at the change. It refuses changes outside the editable paths and changes that are too large.
+4. The project's tests run.
+5. The exam runs: the changed code replays jobs from an earlier night and must give the same answers.
+6. Gatekeeper pushes a branch and opens a pull request.
+7. Gatekeeper waits for SonarQube's verdict for that exact commit.
+8. If something fails, there is at most one more try, with the findings if SonarQube gave any.
+9. Then it stops and waits for a person.
+
+## Start it
+
+You need:
+
+- Node 24 or later, and `npm ci`
+- `git`
+- `gh`, signed in
+- Tirion, signed in
+- a repository that is connected to SonarQube Cloud
+
+Set the repository, the SonarQube project, the editable paths, the checks and the limits in `nightwatch.config.json`. Then run:
 
 ```sh
-npm test                       # unit and integration tests (integration starts real processes)
-npm run smoke                  # short run with labelled controls; not a night run
-npm run recovery               # kills its own disposable scheduler and resumes it
-npm run night                  # full run; --run-id, --minutes and --interval-seconds are optional
-npm run night -- --resume ID   # resume with the original settings
-npm run report -- --run ID     # recompute and print the report; --sonar FILE --revision SHA optional
-npm run repro -- '<json>'      # rerun a spec copied from a report
-npm run summarize -- FILE      # summarize one TAP or JUnit file
+npm run shift
 ```
 
-## Reading results
+`--run-id`, `--minutes` and `--interval-seconds` are optional for a new run. `--no-repairs` runs only the test night.
 
-- **Execution status** says how the run ended: `COMPLETE` (the observed time target was reached and the final suite was run), `PARTIAL`, `HELD` or `BOUNDED-DEMO`.
-- **Local quality** is `CLEAN` or `NOT CLEAN`. It needs proof for every job, a passing final suite, consistent receipts and no observed, inconclusive or omitted failures. `night` and `report` exit non-zero otherwise. Labelled controls are listed separately and are not product findings.
-- Observed time is the sum of all segments. The longest single segment is shown beside it; a stitched total is not continuous execution.
+The project stores no secret. It uses the sign-ins of `gh` and Tirion. No environment variable is required. `TIRION_HOME` and `TIRION_SETTINGS_PATH` are optional.
 
-A run is bound to its directory, source and test files, Node and Omega versions, policy, seed and configuration. If any of these change, start a new run.
+## Pull the plug
 
-## Limitations
+To try it, start a shift and note the run ID it prints. Then find the processes, kill them and resume:
+
+```sh
+pgrep -fl 'src/(shift|cli|crew)\.mjs'
+kill -9 PID...
+npm run shift -- --resume ID
+```
+
+If you kill only the test night or only the crew, the shift starts it again.
+
+Pressing Ctrl-C leaves the same state on disk as a crash.
+
+What is kept:
+
+- Finished work is adopted, never repeated.
+- A sealed Scout result whose acknowledgement was lost is adopted as it stands.
+- The repair ledger says where each repair stands. A branch or pull request that already exists is adopted.
+
+What runs again:
+
+- An interrupted Scout task. This is safe because it is a pure function of its saved seed. Each repeat is recorded in the journal, checked by the proof and counted in the report.
+- An interrupted triage, from the Omega checkpoint.
+- An interrupted fix, in a new folder. Anything left over from the old attempt can only write into the old folder.
+- Checks that had not been recorded.
+
+A kill at any write is recoverable. The resume restores lost bookkeeping and marks it `recovered`: a checkpoint record that Omega had stored but the journal had not, the acknowledgement of a finished triage, and the heartbeat of a job that had already closed. The writer lock is created in one step, so it is never left half written. Omega events are telemetry and are never restored, so an interrupted pass may be missing its last events.
+
+Tirion and the checks are started through a small leash. When the crew dies, the leash stops them within a few seconds.
+
+How to see it in the log: `npm run log -- ID` shows `process stopped (last sign of life)`, then `picked up again` with the number of finished jobs kept. For the crew it names the step of the repair it continues from.
+
+## What it will never do
+
+- merge
+- push to the main branch
+- force-push
+- delete remote branches
+- change settings
+- accept pending or unknown as passed
+- change tests or configuration
+
+## Read the results
+
+```sh
+npm run log -- ID                    # the night as a story; add --follow to watch
+npm run report -- --run ID           # recompute and print the morning report
+npm run crew -- status ID            # where each repair stands
+npm run crew -- trace ID REPAIR      # the records that led to one repair's result
+npm run merge -- ID NUMBER           # a person at a terminal merges one ready pull request
+npm run publish-log -- ID            # copy the logs for an outside reader; add --partial for an unfinished run
+```
+
+- **COMPLETE**: the test night reached its time target and ran the final test suite.
+- **PARTIAL**: the run ended before that.
+- **HELD**: something could not be trusted, so it was set aside for a person.
+- **CLEAN**: every job has proof, the final suite passed, the receipts agree and no failure was observed or left unjudged. It is not a promise that there are no defects. **NOT CLEAN** means one of these is missing.
+
+`BOUNDED-DEMO` marks a short demonstration run with a fixed number of jobs.
+
+## How it is built
+
+| Group | Source files in `src/` |
+| --- | --- |
+| Test night | `cli`, `runner`, `agents`, `worker`, `suite`, `limits`, `campaign`, `history`, `summarize` |
+| Repair crew | `crew`, `crew-config`, `repair-model`, `issues`, `github`, `fixer`, `workspace`, `patch-guard`, `action-gate`, `exam` |
+| Evidence | `ledger`, `run-chain`, `graph`, `state`, `run-files`, `nightlog`, `report`, `sonar`, `publish` |
+| Tools | `shift`, `merge`, `leash`, `process`, `smoke`, `recovery` |
+
+For development:
+
+```sh
+npm test          # unit and integration tests; integration starts real processes
+npm run smoke     # a short run with labelled controls
+npm run recovery  # kills its own disposable scheduler and checks that every job still finishes
+```
+
+## Limits
 
 - `CLEAN` covers sampled inputs and local files only. It does not prove the absence of defects, and it says nothing about external quality gates.
-- Digests detect accidental damage and inconsistency. They are not signatures, so someone who can rewrite the run directory can forge a consistent one.
-- A task interrupted with an unknown outcome is held and not reissued.
-- At most 20 failing cases per batch are re-verified; the rest are counted as omitted.
-- Lint, type checking and coverage are not configured. SonarQube is read only from an exported file.
+- Tirion runs with its own workspace guard and tool list and without an operating system sandbox, because it needs the login keychain.
+- The hash chains of the journal, the receipts and the repair ledger notice edits, removals, swaps and a journal cut after a receipt. They do not notice a cut of the last receipts, or somebody who rewrites everything. Digests and chains are not signatures.
+- The exam covers the summarizer, not the whole program.
+- Only small issues are tried.
+- A Scout task gets only a few attempts. If all are interrupted, the job is held.
+- Only a limited number of failing cases per batch are checked again. The rest are counted as omitted.
+- Lint, type checking and coverage are not configured locally. The report reads SonarQube only from an exported file.
+- The leash cannot stop a program that moves itself out of its process group, or one whose leash was itself killed with `kill -9`.
+- Checks that run again after a crash use the same folder. They could overlap for a moment with checks left over from before.
+
+## Made with
+
+Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently.

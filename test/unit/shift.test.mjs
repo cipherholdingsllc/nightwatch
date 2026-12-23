@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { restartDecision, runShift } from "../../src/shift.mjs";
+import { appendLine, readLines } from "../../src/state.mjs";
+
+const HOUR = 3_600_000;
+const NOW = 10 * HOUR;
+
+test("restart, wait or give up", () => {
+  const table = [
+    [[], "restart", 0],
+    [[NOW], "wait", 2000],
+    [[NOW - 2000], "restart", 0],
+    [[NOW - 5000, NOW], "wait", 10_000],
+    [[NOW - 9000, NOW - 4000], "wait", 6000],
+    [[NOW - 9000, NOW - 5000, NOW], "wait", 30_000],
+    [[NOW - 9000, NOW - 6000, NOW - 3000, NOW], "give-up", 0],
+    [[NOW - HOUR, NOW - 6000, NOW - 3000, NOW], "wait", 30_000],
+  ];
+  for (const [history, action, waitMs] of table) assert.deepEqual(restartDecision(history, NOW), { action, waitMs }, JSON.stringify(history));
+});
+
+const WAITS = 'process.on("disconnect", () => process.exit(0));';
+
+function setup(t, scripts) {
+  const runDir = mkdtempSync(path.join(os.tmpdir(), "shift-"));
+  t.after(() => rmSync(runDir, { recursive: true, force: true }));
+  mkdirSync(path.join(runDir, "state"));
+  const commands = Object.fromEntries(Object.entries(scripts).map(([name, source]) => {
+    const file = path.join(runDir, `${name}.mjs`);
+    writeFileSync(file, source);
+    return [name, () => [file]];
+  }));
+  let time = NOW;
+  const waits = [];
+  const clock = {
+    now: () => time,
+    async sleep(ms) {
+      waits.push(ms);
+      time += ms;
+    },
+  };
+  const records = () => readLines(path.join(runDir, "state/shift.jsonl"));
+  const options = { runDir, commands, clock, print: () => {}, pollMs: 50 };
+  return { runDir, options, waits, records };
+}
+
+const of = (records, type, child) => records.filter((r) => r.type === type && r.child === child);
+
+async function until(condition) {
+  const deadline = Date.now() + 10_000;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, "condition was not reached");
+    await delay(20);
+  }
+}
+
+test("a normal end of each child starts nothing again", async (t) => {
+  const { options, records } = setup(t, { night: "", crew: "" });
+  assert.deepEqual(await runShift(options), { status: "done" });
+  for (const child of ["night", "crew"]) {
+    assert.equal(of(records(), "child.started", child).length, 1);
+    assert.equal(of(records(), "child.ended", child)[0].code, 0);
+  }
+});
+
+test("a child that keeps crashing is retried three times, then everything stops", async (t) => {
+  const { options, records, waits } = setup(t, { night: "process.exit(3);", crew: WAITS });
+  assert.deepEqual(await runShift(options), { status: "gave-up" });
+  assert.deepEqual(waits, [2000, 10_000, 30_000]);
+  assert.deepEqual(of(records(), "child.started", "night").map((r) => r.segment), [1, 2, 3, 4]);
+  assert.equal(of(records(), "gave.up", "night")[0].code, 3);
+  assert.equal(of(records(), "child.started", "crew").length, 1);
+  assert.equal(of(records(), "child.ended", "crew").length, 1);
+});
+
+test("a child killed by a signal is started again", async (t) => {
+  const once = `
+    import { existsSync, writeFileSync } from "node:fs";
+    const marker = new URL("./marker", import.meta.url);
+    if (!existsSync(marker)) {
+      writeFileSync(marker, "");
+      process.kill(process.pid, "SIGKILL");
+    }`;
+  const { options, records } = setup(t, { night: once });
+  assert.deepEqual(await runShift(options), { status: "done" });
+  assert.deepEqual(of(records(), "child.ended", "night").map((r) => r.signal), ["SIGKILL", null]);
+});
+
+test("stopping the shift closes the channel and restarts nothing", async (t) => {
+  const { options, records } = setup(t, { night: WAITS, crew: WAITS });
+  const controller = new AbortController();
+  const running = runShift({ ...options, signal: controller.signal });
+  await until(() => records().length === 2);
+  controller.abort();
+  assert.deepEqual(await running, { status: "stopped" });
+  assert.equal(records().filter((r) => r.type === "child.started").length, 2);
+  assert.equal(records().filter((r) => r.type === "child.ended").length, 2);
+});
+
+test("a child that ignores the channel and SIGTERM is killed", async (t) => {
+  const stubborn = `
+    import { writeFileSync } from "node:fs";
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    writeFileSync(new URL("./ready", import.meta.url), "");`;
+  const { options, records, runDir } = setup(t, { night: stubborn });
+  const controller = new AbortController();
+  const running = runShift({ ...options, signal: controller.signal, graces: { disconnectMs: 100, killMs: 100 } });
+  await until(() => existsSync(path.join(runDir, "ready")));
+  controller.abort();
+  await running;
+  assert.equal(of(records(), "child.ended", "night")[0].signal, "SIGKILL");
+});
+
+test("a complete run is refused before anything starts", async (t) => {
+  const { options, records, runDir } = setup(t, { night: "" });
+  appendLine(path.join(runDir, "state/receipts.jsonl"), { type: "stop", status: "COMPLETE", segment: 1 });
+  await assert.rejects(runShift(options), /already complete/);
+  assert.deepEqual(records(), []);
+});
+
+test("a resumed shift does not start beside a child of the old one", async (t) => {
+  const { options, records, runDir } = setup(t, { night: "" });
+  // This test process stands in for the old child: it is certainly alive and must not be signalled.
+  appendLine(path.join(runDir, "state/shift.jsonl"), { type: "child.started", child: "night", segment: 1, pid: process.pid });
+  await assert.rejects(runShift({ ...options, graces: { oldChildMs: 60 } }), /HOLD/);
+  assert.equal(records().length, 1);
+});

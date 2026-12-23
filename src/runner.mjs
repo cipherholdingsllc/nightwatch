@@ -6,8 +6,11 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { JOB_ID, paths, POLICY_ID, runJob } from "./agents.mjs";
 import { caseSpec, seedFrom, TIMEZONES } from "./campaign.mjs";
+import { completedList, eventLetter, historyProblem, splitPasses } from "./history.mjs";
 import { assessRun, writeReport } from "./report.mjs";
-import { acquireLock, appendLine, isAlive, readLines, readSealed, root, treeHash } from "./state.mjs";
+import { openRecords } from "./run-chain.mjs";
+import { eventsFile, journalFile, loadIdentity, observedMs, runDirectory } from "./run-files.mjs";
+import { acquireLock, isAlive, readLines, readSealed, root, treeHash, writeAtomic } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
 const MAX_PAUSE_MS = 10_000;
@@ -17,10 +20,7 @@ export const identityDigest = (identity) => sha256(JSON.stringify(identity));
 
 export const DEFAULTS = { durationMs: 390 * 60_000, intervalMs: 60_000, casesPerBatch: 80, maxSize: 2000, suiteEvery: 10, controls: false, maxJobs: 0 };
 
-export const runDirectory = (runId) => {
-  if (!/^[A-Za-z0-9][\w-]{0,63}$/.test(runId)) throw new Error("run ID must be 1-64 letters, digits, '-' or '_'");
-  return path.join(root, "runs", runId);
-};
+export { eventsFile, journalFile, loadIdentity, observedMs, receiptsFile, runDirectory } from "./run-files.mjs";
 
 export function createRun(runId = `night-${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}-${randomBytes(3).toString("hex")}`, overrides = {}) {
   const runDir = runDirectory(runId);
@@ -31,15 +31,10 @@ export function createRun(runId = `night-${new Date().toISOString().replace(/\D/
   mkdirSync(path.join(root, "runs"), { recursive: true });
   mkdirSync(runDir); // fails if the run ID was used before
   mkdirSync(path.join(runDir, "state"));
-  const identity = { runId, tree: treeHash(), campaignSeed: seedFrom(runId), config, configDigest: sha256(JSON.stringify(config)), node: process.version, omega: omegaVersion(), policy: POLICY_ID, model: "none" };
+  const identity = { runId, tree: treeHash(), campaignSeed: seedFrom(runId), config, configDigest: sha256(JSON.stringify(config)), node: process.version, omega: omegaVersion(), policy: POLICY_ID, model: "none", chained: true };
   writeFileSync(path.join(runDir, "identity.json"), JSON.stringify(identity, null, 2), { flag: "wx", mode: 0o400 });
   return runId;
 }
-
-export const loadIdentity = (runDir) => JSON.parse(readFileSync(path.join(runDir, "identity.json"), "utf8"));
-export const journalFile = (runDir) => path.join(runDir, "state/journal.jsonl");
-export const receiptsFile = (runDir) => path.join(runDir, "state/receipts.jsonl");
-export const eventsFile = (runDir) => path.join(runDir, "state/events.jsonl");
 
 /** Ways the run's bound identity differs from this directory, checkout and runtime. */
 export function identityProblems(runDir, identity) {
@@ -53,13 +48,6 @@ export function identityProblems(runDir, identity) {
     [identity.configDigest === sha256(JSON.stringify(identity.config)), "configuration digest does not match"],
   ];
   return checks.filter(([ok]) => !ok).map(([, problem]) => problem);
-}
-
-/** Monotonic time observed across all segments of a run. */
-export function observedMs(receipts) {
-  const segments = new Map();
-  for (const r of receipts) segments.set(r.segment, Math.max(segments.get(r.segment) ?? 0, r.elapsedMs ?? 0));
-  return [...segments.values()].reduce((a, b) => a + b, 0);
 }
 
 const whole = (value) => Number.isInteger(value) && value >= 0;
@@ -78,36 +66,57 @@ function totalsAgree(task, { status, measured, failures }) {
   return failures.length + m.omittedSuspects <= m.cases && (failures.length > 0 || m.omittedSuspects === 0);
 }
 
-const completedList = (entry) => (Array.isArray(entry.completed) ? entry.completed.join() : "?");
-
-// One letter per record, so that a whole job history can be matched against the only orders a run writes.
-function journalLetter(e) {
-  if (e.type === "child") return Number.isInteger(e.pid) && e.pid > 0 ? "C" : "?";
-  if (e.type === "checkpoint") return { "after_superstep:scout": "1", "after_superstep:scout,triage": "2", "finished:scout,triage": "3" }[`${e.phase}:${completedList(e)}`] ?? "?";
-  return { "job.start": "J", "scout.intent": "I", "scout.done": "D", "triage.intent": "T", "triage.done": "E", "job.done": "Z" }[e.type] ?? "?";
+function readDefinition(file) {
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return undefined; // missing or unreadable: the caller reports it
+  }
 }
 
-function eventLetter(e) {
-  if (e.type === "handoff") return "h";
-  if (e.type === "adopted") return "a";
-  if (e.type === "resume-from-checkpoint") return completedList(e) === "scout" ? "r" : "?";
-  if (e.type !== "omega") return "?";
-  const step = e.kind?.startsWith?.("workflow.step.") ? `:${e.nodeId}` : "";
-  return {
-    "workflow.started": "W",
-    "workflow.superstep.started": "S",
-    "workflow.step.started:scout": "s",
-    "workflow.step.finished:scout": "f",
-    "workflow.step.started:triage": "t",
-    "workflow.step.finished:triage": "g",
-    "workflow.checkpointed": "c",
-    "workflow.finished": "F",
-  }[`${e.kind}${step}`] ?? "?";
+/** Why a closed job's evidence is incomplete, as [proof, reason]. */
+function evidenceGap({ job, result, triage, entries, own }) {
+  if (!job || result.state === "missing" || triage.state === "missing") return ["MISSING", "job definition or sealed result is missing"];
+  if (result.state !== "valid" || triage.state !== "valid") return ["STALE", "sealed result was altered"];
+  const completed = (e) => e.type === "checkpoint" && e.phase === "finished" && completedList(e) === "scout,triage";
+  if (!entries.some(completed)) return ["MISSING", "finished checkpoint is missing"];
+  if (!own.some((e) => e.type === "omega" && e.kind === "workflow.finished")) return ["MISSING", "Omega workflow.finished evidence is missing"];
+  return undefined;
 }
 
-const JOURNAL_ORDER = /^JICD1(?:TC*)+E23Z$/;
-// Scout once (or interrupted before its checkpoint and then adopted), any interrupted triage attempts, one complete triage.
-const EVENT_ORDER = /^(?:(?:W(?:S(?:sa?)?)?)+WSsa|WSs)fc(?:(?:S(?:th?)?)?(?:rW(?:S(?:th?)?)?)*rW)?SthgccF$/;
+/** Records, plan and sealed evidence must all bind to each other. */
+function bindingProblem({ identity, jobId, position, job, result, triage, of }) {
+  const once = ["job.start", "job.done", "scout.done"].every((type) => of(type).length === 1);
+  if (!once || of("scout.intent").length !== of("scout.retry").length + 1) return "journal records are duplicated or missing";
+  if (jobId !== jobIdFor(position) || !matchesPlan(identity, job, position)) return "job does not match the run plan";
+  const scoutDigest = of("scout.done")[0].digest;
+  const bound = (body) => body.tree === identity.tree && body.jobId === jobId;
+  if (result.digest !== scoutDigest || !bound(result.body) || !isDeepStrictEqual(result.body.task, job.task)) return "scout evidence does not match";
+  if (triage.digest !== of("triage.done").at(-1)?.digest || !bound(triage.body) || triage.body.scoutDigest !== scoutDigest) return "triage evidence does not match";
+  return undefined;
+}
+
+function handoffProblem({ of, own }) {
+  const scoutDigest = of("scout.done")[0].digest;
+  const handoffs = own.filter((e) => e.type === "handoff");
+  const intents = of("triage.intent").length;
+  // A pass that adopted a finished triage verified nothing, so it has no intent.
+  const verifying = splitPasses(own.map(eventLetter).join("")).filter((pass) => pass.includes("t") && !pass.includes("b")).length;
+  const genuine = handoffs.every((e) => e.from === "scout" && e.to === "triage" && e.digest === scoutDigest);
+  if (intents < 1 || handoffs.length < intents || intents > verifying || !genuine) return "handoff evidence does not match";
+  return undefined;
+}
+
+function outcomeProblem({ job, result, triage, of }) {
+  const suspects = result.body.result?.failures?.reduce((n, s) => n + s.failures.length, 0);
+  let expected = suspects === 0 ? "clean-sample" : "failures";
+  if (result.body.result?.status !== "ok") expected = "inconclusive";
+  const outcomes = [...of("triage.done"), ...of("job.done")].map((e) => e.outcome);
+  const control = job.task.kind === "control";
+  if (triage.body.outcome !== expected || triage.body.verdicts?.length !== suspects || outcomes.some((o) => o !== expected) || triage.body.verdicts.some((v) => v.control !== control)) return "outcomes contradict each other";
+  if (!totalsAgree(job.task, result.body.result ?? {})) return "measured totals contradict the task or outcome";
+  return undefined;
+}
 
 /** Proof status per job, recomputed from disk: PROVEN, STALE, MISSING, HELD or UNFINISHED. */
 export function verifyRun(runDir) {
@@ -118,55 +127,42 @@ export function verifyRun(runDir) {
   return [...ids].map((jobId, position) => {
     const entries = journal.filter((e) => e.jobId === jobId);
     const of = (type) => entries.filter((e) => e.type === type);
-    const base = { jobId, scoutRuns: of("scout.intent").length };
+    const base = { jobId, scoutRuns: of("scout.intent").length, scoutRetries: of("scout.retry").length };
     if (!JOB_ID.test(jobId)) return { ...base, jobId: "invalid-job-id", proof: "STALE", reason: "untrusted job ID" };
     const files = paths(runDir, jobId);
-    let job;
-    try {
-      job = JSON.parse(readFileSync(files.job, "utf8"));
-    } catch { /* missing or unreadable: reported below */ }
+    const job = readDefinition(files.job);
     Object.assign(base, { kind: job?.task?.kind, final: job?.final === true });
     const held = of("job.held").at(-1);
     if (held) return { ...base, proof: "HELD", reason: held.reason };
     if (of("job.done").length === 0) return { ...base, proof: "UNFINISHED" };
     const [result, triage] = [files.result, files.triage].map((file) => readSealed(file));
     const own = events.filter((e) => e.jobId === jobId);
-    const fail = (proof, reason) => ({ ...base, proof, reason });
-    if (!job || result.state === "missing" || triage.state === "missing") return fail("MISSING", "job definition or sealed result is missing");
-    if (result.state !== "valid" || triage.state !== "valid") return fail("STALE", "sealed result was altered");
-    const completed = (e) => e.phase === "finished" && completedList(e) === "scout,triage";
-    if (!of("checkpoint").some(completed)) return fail("MISSING", "finished checkpoint is missing");
-    if (!own.some((e) => e.type === "omega" && e.kind === "workflow.finished")) return fail("MISSING", "Omega workflow.finished evidence is missing");
-    if (of("job.start").length !== 1 || of("job.done").length !== 1 || of("scout.intent").length !== 1 || of("scout.done").length !== 1) return fail("STALE", "journal records are duplicated or missing");
-    if (jobId !== jobIdFor(position) || !matchesPlan(identity, job, position)) return fail("STALE", "job does not match the run plan");
-    const scoutDigest = of("scout.done")[0].digest;
-    const bound = (body) => body.tree === identity.tree && body.jobId === jobId;
-    if (result.digest !== scoutDigest || !bound(result.body) || !isDeepStrictEqual(result.body.task, job.task)) return fail("STALE", "scout evidence does not match");
-    if (triage.digest !== of("triage.done").at(-1)?.digest || !bound(triage.body) || triage.body.scoutDigest !== scoutDigest) return fail("STALE", "triage evidence does not match");
-    const handoffs = own.filter((e) => e.type === "handoff");
-    const intents = of("triage.intent").length;
-    const resumes = own.filter((e) => e.type === "resume-from-checkpoint" && completedList(e) === "scout").length;
-    if (intents < 1 || handoffs.length < intents || intents - 1 > resumes || !handoffs.every((e) => e.from === "scout" && e.to === "triage" && e.digest === scoutDigest)) return fail("STALE", "handoff evidence does not match");
-    const suspects = result.body.result?.failures?.reduce((n, s) => n + s.failures.length, 0);
-    const expected = result.body.result?.status !== "ok" ? "inconclusive" : suspects === 0 ? "clean-sample" : "failures";
-    const outcomes = [...of("triage.done"), ...of("job.done")].map((e) => e.outcome);
-    if (triage.body.outcome !== expected || triage.body.verdicts?.length !== suspects || outcomes.some((o) => o !== expected) || triage.body.verdicts.some((v) => v.control !== (job.task.kind === "control"))) return fail("STALE", "outcomes contradict each other");
-    if (!totalsAgree(job.task, result.body.result ?? {})) return fail("STALE", "measured totals contradict the task or outcome");
-    if (!JOURNAL_ORDER.test(entries.map(journalLetter).join(""))) return fail("STALE", "journal history is incomplete, duplicated or out of order");
-    if (!EVENT_ORDER.test(own.map(eventLetter).join(""))) return fail("STALE", "Omega event history is incomplete, duplicated or out of order");
+    const evidence = { identity, jobId, position, job, result, triage, entries, own, of };
+    const gap = evidenceGap(evidence);
+    if (gap) return { ...base, proof: gap[0], reason: gap[1] };
+    const problem = bindingProblem(evidence) ?? handoffProblem(evidence) ?? outcomeProblem(evidence) ?? historyProblem(evidence);
+    if (problem) return { ...base, proof: "STALE", reason: problem };
     return { ...base, proof: "PROVEN", result: result.body.result, triage: triage.body };
   });
 }
 
 const finalIdentity = (identity) => ({ ...identity, config: { ...identity.config, controls: false, suiteEvery: 1 } });
 
-/** True only when a saved job is exactly what this run would plan at `position`, with run-local scratch. */
+// A saved run may be checked in another folder, so only the shape of its recorded path can be judged.
+function isRunScratch(runId, scratch) {
+  const ending = path.join(path.sep, "runs", runId, "state", "scratch");
+  return typeof scratch === "string" && path.isAbsolute(scratch) && path.normalize(scratch) === scratch && scratch.endsWith(ending);
+}
+
+/** True only when a saved job is exactly what this run would plan at `position`, with scratch inside a run of this ID. */
 export function matchesPlan(identity, job, position) {
   try {
     const final = job.final === true;
     if (final && identity.config.maxJobs) return false;
-    const scratch = path.join(runDirectory(identity.runId), "state/scratch");
+    runDirectory(identity.runId); // refuses an unsafe run ID
+    const { scratch } = job.task;
     const expected = planJob(final ? finalIdentity(identity) : identity, position, scratch);
+    if (expected.task.kind === "cases" && !isRunScratch(identity.runId, scratch)) return false;
     if (final) expected.final = true;
     // Pauses exist only for the bounded recovery demonstration.
     const bounded = (ms) => identity.config.maxJobs > 0 && Number.isInteger(ms) && ms > 0 && ms <= MAX_PAUSE_MS;
@@ -210,6 +206,119 @@ const sleep = (ms, signal) =>
     signal.addEventListener("abort", done);
   });
 
+/** Closed jobs whose process died before the heartbeat. One writer works one job, so at most one. */
+function lostHeartbeats(finished, receipts) {
+  const beats = new Set(receipts.filter((r) => r.type === "heartbeat").map((r) => r.jobId));
+  const lost = [...finished].filter((jobId) => !beats.has(jobId));
+  if (lost.length > 1) throw new Error("HOLD: more than one closed job has no heartbeat");
+  return lost;
+}
+
+/** Refuses to resume when earlier records cannot be built on; returns the IDs of closed jobs. */
+function closedJobs({ runDir, identity, journal, receipts }) {
+  if (receipts.some((r) => r.type === "start" && r.identity !== identityDigest(identity))) throw new Error("HOLD: run identity changed since an earlier segment");
+  if (receipts.some((r) => r.type === "stop" && r.status === "COMPLETE")) throw new Error("run is already complete");
+  const closings = journal.filter((e) => e.type === "job.done" || e.type === "job.held");
+  const finished = new Set(closings.map((e) => e.jobId));
+  if (journal.some((e) => e.type === "child" && !finished.has(e.jobId) && isAlive(e.pid))) throw new Error("HOLD: a child of an unfinished job may still be running");
+  const damaged = (j) => finished.has(j.jobId) && (j.proof === "STALE" || j.proof === "MISSING");
+  if (closings.length !== finished.size || verifyRun(runDir).some(damaged)) throw new Error("HOLD: an earlier completion is duplicated, stale or missing evidence");
+  return finished;
+}
+
+/** Reconciles interrupted jobs first: adopt what is proven, resume from checkpoints, hold the rest. */
+async function reconcile({ runDir, identity, startedIds, finished, record, receipt, execute, scratch }) {
+  // A job closed here gets its heartbeat like any other, or a later resume would count it as lost.
+  const hold = (jobId, reason) => {
+    record({ type: "job.held", jobId, reason });
+    receipt("heartbeat", { jobId });
+  };
+  if (startedIds.some((id, position) => id !== jobIdFor(position))) throw new Error("HOLD: journal job IDs are not the planned sequence");
+  for (const [position, jobId] of startedIds.entries()) {
+    if (finished.has(jobId)) continue;
+    const file = paths(runDir, jobId).job;
+    if (!existsSync(file)) {
+      hold(jobId, "job definition missing");
+      continue;
+    }
+    const saved = readDefinition(file);
+    if (!saved || !matchesPlan(identity, saved, position)) hold(jobId, "saved job plan does not match this run");
+    // A worker writes into the scratch directory, so only this run's real one will do.
+    else if (saved.task.scratch !== undefined && saved.task.scratch !== scratch) hold(jobId, "saved job names another scratch directory");
+    else await execute(saved);
+  }
+}
+
+/** Starts and executes jobs; `wasInterrupted` says whether a stop cut one short. */
+function jobRunner({ runDir, record, receipt, signal, demo, log }) {
+  let interrupted = false;
+  const execute = async (job) => {
+    const outcome = await runJob({ runDir, job, journal: readLines(journalFile(runDir)), record, signal });
+    // A stopped job is left as a crash would leave it: no heartbeat.
+    if (outcome.status === "stopped") interrupted = true;
+    else receipt("heartbeat", { jobId: job.jobId });
+    const summary = [job.jobId, job.task.kind, outcome.status, outcome.outcome].filter(Boolean).join(" ");
+    log(outcome.reason ? `${summary}: ${outcome.reason}` : summary);
+  };
+  const startJob = async (job) => {
+    if (demo.pause?.job === job.index) {
+      if (demo.pause.stage === "scout") job.task = { ...job.task, pauseMs: demo.pause.ms };
+      else job.triagePauseMs = demo.pause.ms;
+    }
+    // Definition first, so a crash can never leave a started job without one.
+    writeAtomic(paths(runDir, job.jobId).job, JSON.stringify(job));
+    record({ type: "job.start", jobId: job.jobId });
+    await execute(job);
+  };
+  return { execute, startJob, wasInterrupted: () => interrupted };
+}
+
+/** Works the timed slots until the time, job limit, a stop or a changed tree ends them. */
+async function runSlots({ identity, index, remaining, elapsed, signal, segment, scratch, record, startJob }) {
+  const { config } = identity;
+  let next = index;
+  let slot = 0;
+  while (!signal.aborted && elapsed() < remaining) {
+    if (config.maxJobs && next >= config.maxJobs) break;
+    const due = slot * config.intervalMs;
+    if (due >= remaining) {
+      await sleep(remaining - elapsed(), signal);
+      continue;
+    }
+    if (elapsed() >= due + config.intervalMs && slot > 0) {
+      record({ type: "slot.missed", slot, segment });
+      slot += 1;
+      continue;
+    }
+    await sleep(due - elapsed(), signal);
+    if (signal.aborted) break;
+    if (treeHash() !== identity.tree) return { index: next, holdReason: "source tree changed during the run" };
+    await startJob(planJob(identity, next, scratch));
+    next += 1;
+    slot += 1;
+  }
+  return { index: next };
+}
+
+/** Final check: the project's own tests, shuffled, on the same tree. */
+async function finalSuite({ runDir, identity, index, scratch, startJob }) {
+  let proof = verifyRun(runDir).at(-1);
+  // A final suite that a resume has just completed is finished work: do not run another.
+  if (!(proof?.final && proof.proof === "PROVEN")) {
+    const job = { ...planJob(finalIdentity(identity), index, scratch), final: true };
+    await startJob(job);
+    proof = verifyRun(runDir).find((j) => j.jobId === job.jobId);
+  }
+  if (proof?.proof !== "PROVEN") return "inconclusive";
+  return proof.triage.outcome === "clean-sample" ? "passed" : proof.triage.outcome;
+}
+
+function runStatus({ config, holdReason, index, interrupted, aborted, total, finalCheck }) {
+  if (holdReason) return "HELD";
+  if (config.maxJobs) return index >= config.maxJobs && !interrupted ? "BOUNDED-DEMO" : "PARTIAL";
+  return !aborted && total >= config.durationMs && finalCheck !== "not run" ? "COMPLETE" : "PARTIAL";
+}
+
 /** Runs or resumes a run. `demo` injects real pauses into named jobs for the recovery demonstration. */
 export async function executeRun(runId, { demo = {}, log = () => {} } = {}) {
   const runDir = runDirectory(runId);
@@ -225,100 +334,37 @@ export async function executeRun(runId, { demo = {}, log = () => {} } = {}) {
     if (problem) throw new Error(`HOLD: ${problem}; earlier evidence does not apply. Start a new run.`);
     process.env.OMEGA_HOME = path.join(runDir, "state/omega-home");
     const scratch = path.join(runDir, "state/scratch");
-    const journal = readLines(journalFile(runDir), { repair: true });
-    const receipts = readLines(receiptsFile(runDir), { repair: true });
+    const records = openRecords(runDir, identity);
+    const { journal, receipts, record } = records;
     readLines(eventsFile(runDir), { repair: true });
-    if (receipts.some((r) => r.type === "start" && r.identity !== identityDigest(identity))) throw new Error("HOLD: run identity changed since an earlier segment");
-    if (receipts.some((r) => r.type === "stop" && r.status === "COMPLETE")) throw new Error("run is already complete");
-    const finished = new Set(journal.filter((e) => e.type === "job.done" || e.type === "job.held").map((e) => e.jobId));
-    if (journal.some((e) => e.type === "child" && !finished.has(e.jobId) && isAlive(e.pid))) throw new Error("HOLD: a child of an unfinished job may still be running");
-    const closings = journal.filter((e) => e.type === "job.done" || e.type === "job.held");
-    if (closings.length !== finished.size || verifyRun(runDir).some((j) => finished.has(j.jobId) && (j.proof === "STALE" || j.proof === "MISSING"))) throw new Error("HOLD: an earlier completion is duplicated, stale or missing evidence");
+    const finished = closedJobs({ runDir, identity, journal, receipts });
+    const lost = lostHeartbeats(finished, receipts);
     rmSync(scratch, { recursive: true, force: true });
     mkdirSync(scratch, { recursive: true });
 
-    const record = (entry) => appendLine(journalFile(runDir), entry);
     const segment = new Set(receipts.map((r) => r.segment)).size + 1;
     const before = observedMs(receipts);
     const started = process.hrtime.bigint();
     const elapsed = () => Number(process.hrtime.bigint() - started) / 1e6;
-    const receipt = (type, extra = {}) => appendLine(receiptsFile(runDir), { type, segment, elapsedMs: Math.round(elapsed()), ...extra });
+    const receipt = (type, extra = {}) => records.receipt({ type, segment, elapsedMs: Math.round(elapsed()), ...extra });
     receipt("start", { elapsedMs: 0, resumed: segment > 1, cpus: os.availableParallelism(), identity: identityDigest(identity) });
+    for (const jobId of lost) receipt("heartbeat", { jobId, recovered: true });
 
-    const execute = async (job) => {
-      const outcome = await runJob({ runDir, job, journal: readLines(journalFile(runDir)), record, signal: controller.signal });
-      receipt("heartbeat", { jobId: job.jobId });
-      log(`${job.jobId} ${job.task.kind} ${outcome.status}${outcome.outcome ? ` ${outcome.outcome}` : ""}${outcome.reason ? `: ${outcome.reason}` : ""}`);
-    };
-
-    // Reconcile interrupted jobs first: adopt what is proven, resume from checkpoints, hold the rest.
+    const { execute, startJob, wasInterrupted } = jobRunner({ runDir, record, receipt, signal: controller.signal, demo, log });
     const startedIds = [...new Set(journal.filter((e) => e.type === "job.start").map((e) => e.jobId))];
-    if (startedIds.some((id, position) => id !== jobIdFor(position))) throw new Error("HOLD: journal job IDs are not the planned sequence");
-    for (const [position, jobId] of startedIds.entries()) {
-      if (finished.has(jobId)) continue;
-      const file = paths(runDir, jobId).job;
-      if (!existsSync(file)) {
-        record({ type: "job.held", jobId, reason: "job definition missing" });
-        continue;
-      }
-      let saved;
-      try {
-        saved = JSON.parse(readFileSync(file, "utf8"));
-      } catch { /* held below */ }
-      if (saved && matchesPlan(identity, saved, position)) await execute(saved);
-      else record({ type: "job.held", jobId, reason: "saved job plan does not match this run" });
-    }
+    await reconcile({ runDir, identity, startedIds, finished, record, receipt, execute, scratch });
 
-    let index = startedIds.length;
-    const startJob = async (job) => {
-      if (demo.pause?.job === job.index) {
-        if (demo.pause.stage === "scout") job.task = { ...job.task, pauseMs: demo.pause.ms };
-        else job.triagePauseMs = demo.pause.ms;
-      }
-      record({ type: "job.start", jobId: job.jobId });
-      await execute(job);
-    };
     const remaining = config.maxJobs ? Infinity : Math.max(0, config.durationMs - before);
-    let slot = 0;
-    let holdReason;
-    while (!controller.signal.aborted && elapsed() < remaining) {
-      if (config.maxJobs && index >= config.maxJobs) break;
-      const due = slot * config.intervalMs;
-      if (due >= remaining) {
-        await sleep(remaining - elapsed(), controller.signal);
-        continue;
-      }
-      if (elapsed() >= due + config.intervalMs && slot > 0) {
-        record({ type: "slot.missed", slot, segment });
-        slot += 1;
-        continue;
-      }
-      await sleep(due - elapsed(), controller.signal);
-      if (controller.signal.aborted) break;
-      if (treeHash() !== identity.tree) {
-        holdReason = "source tree changed during the run";
-        break;
-      }
-      await startJob(planJob(identity, index, scratch));
-      index += 1;
-      slot += 1;
-    }
+    const slots = await runSlots({ identity, index: startedIds.length, remaining, elapsed, signal: controller.signal, segment, scratch, record, startJob });
+    const { index } = slots;
+    let { holdReason } = slots;
 
-    // Final check: the project's own tests, shuffled, on the same tree.
     let finalCheck = "not run";
-    if (!controller.signal.aborted && !holdReason && !config.maxJobs) {
-      const job = { ...planJob(finalIdentity(identity), index, scratch), final: true };
-      await startJob(job);
-      const proof = verifyRun(runDir).find((j) => j.jobId === job.jobId);
-      finalCheck = proof?.proof !== "PROVEN" ? "inconclusive" : proof.triage.outcome === "clean-sample" ? "passed" : proof.triage.outcome;
-    }
+    if (!controller.signal.aborted && !holdReason && !config.maxJobs) finalCheck = await finalSuite({ runDir, identity, index, scratch, startJob });
     holdReason ??= identityProblems(runDir, identity)[0];
 
     const total = before + elapsed();
-    let status = "PARTIAL";
-    if (holdReason) status = "HELD";
-    else if (config.maxJobs) status = index >= config.maxJobs ? "BOUNDED-DEMO" : "PARTIAL";
-    else if (!controller.signal.aborted && total >= config.durationMs && finalCheck !== "not run") status = "COMPLETE";
+    const status = runStatus({ config, holdReason, index, interrupted: wasInterrupted(), aborted: controller.signal.aborted, total, finalCheck });
     receipt("stop", { status, totalObservedMs: Math.round(total), finalCheck, ...(holdReason ? { holdReason } : {}), stoppedBySignal: controller.signal.aborted });
     const report = writeReport(runDir);
     const { quality, problems } = assessRun(runDir);

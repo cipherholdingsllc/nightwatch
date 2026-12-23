@@ -1,20 +1,17 @@
 // The single bounded child process. It exits as soon as its parent's pipe closes.
-import { spawn } from "node:child_process";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCase } from "./campaign.mjs";
-import { sha256, signatureOf, summarize } from "./summarize.mjs";
+import { SUITE_LIMIT_MS } from "./limits.mjs";
+import { killGroup } from "./process.mjs";
+import { runTests, suiteResult } from "./suite.mjs";
+import { sha256, signatureOf } from "./summarize.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const MAX_SUITE_OUTPUT = 2 * 1024 * 1024;
-let grandchild;
-const stopAll = () => {
-  if (grandchild?.pid) {
-    try { process.kill(-grandchild.pid, "SIGKILL"); } catch { /* already gone */ }
-  }
-};
+let grandchildPid;
+const stopAll = () => killGroup(grandchildPid, "SIGKILL");
 
 async function pool(items, limit, work) {
   const results = new Array(items.length);
@@ -58,32 +55,26 @@ async function runControl(task) {
   return { status: "ok", measured: { controls: 1 }, inputsSha256: sha256(task.mode), failures: failed ? [{ unit: task, control: true, failures: [failure] }] : [] };
 }
 
+// The task arrives on standard input, so only plain digits may reach the child's arguments.
+function wholeNumber(value, name) {
+  const text = String(value);
+  if (!/^\d{1,10}$/.test(text)) throw new Error(`task ${name} must be a whole number`);
+  return text;
+}
+
 async function runSuite(task) {
+  const seed = wholeNumber(task.seed, "seed");
+  const concurrency = wholeNumber(task.concurrency, "concurrency");
   const files = (await readdir(path.join(root, "test/unit"))).filter((f) => f.endsWith(".test.mjs")).sort().map((f) => `test/unit/${f}`);
   const env = { ...process.env, TZ: task.tz };
   delete env.NODE_TEST_CONTEXT;
-  const args = ["--test", "--test-reporter=tap", "--test-randomize", `--test-random-seed=${task.seed}`, `--test-concurrency=${task.concurrency}`, ...files];
-  let output = "";
-  let overflow = false;
-  grandchild = spawn(process.execPath, args, { cwd: root, env, detached: true, stdio: ["ignore", "pipe", "ignore"] });
-  grandchild.stdout.setEncoding("utf8");
-  grandchild.stdout.on("data", (chunk) => {
-    if (output.length + chunk.length > MAX_SUITE_OUTPUT) overflow = true;
-    else output += chunk;
-  });
-  const timer = setTimeout(stopAll, 60_000);
-  const code = await new Promise((resolve) => grandchild.on("close", resolve));
-  clearTimeout(timer);
-  grandchild = undefined;
-  const summary = summarize(output);
-  const inconclusive = overflow || code === null || summary.status !== "ok" || summary.counts.total === 0 || (code !== 0 && summary.counts.fail === 0);
-  const failures = summary.groups.map((g) => ({ signature: g.signature, testId: g.testId, errorType: g.errorType, message: g.message, frames: g.frames }));
-  return {
-    status: inconclusive ? "inconclusive" : "ok",
-    measured: { suiteTests: summary.counts.total, suitePass: summary.counts.pass, suiteFail: summary.counts.fail },
-    inputsSha256: sha256(files.join()),
-    failures: failures.length > 0 ? [{ unit: task, failures }] : [],
+  const args = ["--test", "--test-reporter=tap", "--test-randomize", `--test-random-seed=${seed}`, `--test-concurrency=${concurrency}`, ...files];
+  const onSpawn = (pid) => {
+    grandchildPid = pid; // so that a closed parent pipe can stop the tests
   };
+  const run = await runTests(args, { cwd: root, env, limitMs: SUITE_LIMIT_MS, onSpawn });
+  grandchildPid = undefined;
+  return suiteResult(task, files, run);
 }
 
 const runners = { cases: runCases, control: runControl, suite: runSuite };

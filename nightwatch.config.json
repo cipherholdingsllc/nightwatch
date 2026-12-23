@@ -1,0 +1,26 @@
+{
+  "repository": "cipherholdingsllc/nightwatch",
+  "baseBranch": "main",
+  "sonarProject": "cipherholdingsllc_nightwatch",
+  "editable": ["src/"],
+  "checks": [["npm", "test"]],
+  "checkTimeoutMs": 1500000,
+  "examFile": "test/fixtures/exam.json",
+  "fixer": {
+    "command": "tirion",
+    "profile": "claude-plan",
+    "model": "claude-sonnet-5-6",
+    "timeoutMs": 900000,
+    "maxRequests": 40
+  },
+  "limits": {
+    "maxRepairs": 6,
+    "maxOpenPulls": 3,
+    "scanEveryMs": 900000,
+    "gatePollMs": 30000,
+    "maxGateWaitMs": 1200000,
+    "maxFiles": 3,
+    "maxLines": 220,
+    "maxEffortMinutes": 30
+  }
+}

@@ -1,0 +1,271 @@
+#!/usr/bin/env node
+// Starts the whole night shift with one command and keeps its two children alive.
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { storyPrinter, writeNightLog } from "./nightlog.mjs";
+import { redact } from "./process.mjs";
+import { writeReport } from "./report.mjs";
+import { createRun, loadIdentity, observedMs, receiptsFile, runDirectory } from "./runner.mjs";
+import { acquireLock, appendLine, isAlive, readLines, root } from "./state.mjs";
+
+const HOUR_MS = 3_600_000;
+const RESTART_DELAYS_MS = [2000, 10_000, 30_000];
+const GRACES = { disconnectMs: 20_000, killMs: 10_000, oldChildMs: 30_000 };
+const POLL_MS = 2000;
+// cli.mjs does not watch its channel, so this makes the test night stop when the shift goes away.
+// The channel is unreferenced, or listening would keep a finished child alive.
+const PARENT_WATCH = 'process.on("disconnect", () => process.kill(process.pid, "SIGTERM")); process.channel?.unref();';
+const STOP_WITH_PARENT = `data:text/javascript,${encodeURIComponent(PARENT_WATCH)}`;
+
+/** `history` holds the times (ms) at which one child ended unexpectedly, oldest first. */
+export function restartDecision(history, now) {
+  const recent = history.filter((at) => now - at < HOUR_MS);
+  if (recent.length === 0) return { action: "restart", waitMs: 0 };
+  if (recent.length > RESTART_DELAYS_MS.length) return { action: "give-up", waitMs: 0 };
+  const waitMs = Math.max(0, recent.at(-1) + RESTART_DELAYS_MS[recent.length - 1] - now);
+  return { action: waitMs > 0 ? "wait" : "restart", waitMs };
+}
+
+const realClock = {
+  now: () => Date.now(),
+  async sleep(ms, signal) {
+    try {
+      await delay(ms, undefined, { signal });
+    } catch (error) {
+      // An abort only ends the wait early; the caller looks at the signal.
+      if (error.name !== "AbortError") throw error;
+    }
+  },
+};
+
+const shiftFile = (runDir) => path.join(runDir, "state/shift.jsonl");
+const ledgerOf = (runDir) => path.join(runDir, "repairs/ledger.jsonl");
+const isComplete = (runDir) => readLines(receiptsFile(runDir)).some((r) => r.type === "stop" && r.status === "COMPLETE");
+
+/** Exit code 1 is also what a crash gives, so it counts as an end only when the child recorded one. */
+function endedNormally(runDir, name, { code, signal }) {
+  if (name === "night" && isComplete(runDir)) return true;
+  if (signal !== null) return false;
+  if (code === 0) return true;
+  if (code !== 1) return false;
+  if (name === "night") {
+    const last = readLines(receiptsFile(runDir)).at(-1);
+    // A night that stopped on a signal nobody here sent is started again.
+    return last?.type === "stop" && !last.stoppedBySignal;
+  }
+  return readLines(ledgerOf(runDir)).at(-1)?.type === "crew.stopped";
+}
+
+/** Closes the channel first and only then uses signals. */
+function stopChild(child, { disconnectMs, killMs }) {
+  if (child.connected) child.disconnect();
+  let hardStop;
+  const softStop = setTimeout(() => {
+    child.kill("SIGTERM");
+    hardStop = setTimeout(() => child.kill("SIGKILL"), killMs);
+  }, disconnectMs);
+  child.once("exit", () => {
+    clearTimeout(softStop);
+    clearTimeout(hardStop);
+  });
+}
+
+function waitForEnd(child, { signal, graces }) {
+  return new Promise((resolve) => {
+    const stop = () => stopChild(child, graces);
+    const done = (code, killedBy) => {
+      signal.removeEventListener("abort", stop);
+      resolve({ code, signal: killedBy });
+    };
+    child.once("exit", done);
+    child.on("error", () => {
+      // Without a pid nothing was started, so no exit will follow.
+      if (!child.pid) done(-1, null);
+    });
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+  });
+}
+
+async function runOnce(shift, name) {
+  shift.segments[name] = (shift.segments[name] ?? 0) + 1;
+  const segment = shift.segments[name];
+  // Detached, so a terminal's Ctrl-C reaches only the shift, which then stops the children in order.
+  const child = spawn(process.execPath, shift.commands[name](), { cwd: root, stdio: ["ignore", "ignore", "inherit", "ipc"], detached: true });
+  const ended = waitForEnd(child, shift);
+  appendLine(shiftFile(shift.runDir), { type: "child.started", child: name, segment, code: null, signal: null, pid: child.pid ?? null });
+  const end = await ended;
+  appendLine(shiftFile(shift.runDir), { type: "child.ended", child: name, segment, ...end });
+  return { segment, ...end };
+}
+
+/** Resolves false when this child must not be started again. */
+async function waitToRestart(shift, history) {
+  let decision = restartDecision(history, shift.clock.now());
+  while (decision.action === "wait" && !shift.signal.aborted) {
+    await shift.clock.sleep(decision.waitMs, shift.signal);
+    decision = restartDecision(history, shift.clock.now());
+  }
+  return decision.action !== "give-up";
+}
+
+function giveUp(shift, name, { segment, code, signal }) {
+  appendLine(shiftFile(shift.runDir), { type: "gave.up", child: name, segment, code, signal });
+  shift.print(`the ${name} process kept stopping; giving up and stopping the whole shift`);
+  shift.gaveUp = true;
+  shift.controller.abort();
+}
+
+async function superviseChild(shift, name) {
+  const history = [];
+  while (!shift.signal.aborted) {
+    const end = await runOnce(shift, name);
+    if (shift.signal.aborted || endedNormally(shift.runDir, name, end)) return;
+    history.push(shift.clock.now());
+    shift.print(`the ${name} process ended unexpectedly`);
+    const again = await waitToRestart(shift, history);
+    if (!again) giveUp(shift, name, end);
+  }
+}
+
+/** Children of an earlier shift stop by themselves; they are only watched, never signalled. */
+async function waitForOldChildren(records, timeoutMs) {
+  const key = (r) => `${r.child}:${r.segment}`;
+  const ended = new Set(records.filter((r) => r.type === "child.ended").map(key));
+  const open = records.filter((r) => r.type === "child.started" && Number.isInteger(r.pid) && r.pid > 0 && !ended.has(key(r)));
+  const deadline = Date.now() + timeoutMs;
+  let alive = open.some((r) => isAlive(r.pid));
+  while (alive) {
+    if (Date.now() >= deadline) throw new Error("HOLD: a child of the earlier shift is still running; try again when it has ended");
+    await delay(Math.min(250, timeoutMs));
+    alive = open.some((r) => isAlive(r.pid));
+  }
+}
+
+function lastSegments(records) {
+  const segments = {};
+  for (const r of records) {
+    if (r.type === "child.started") segments[r.child] = Math.max(segments[r.child] ?? 0, r.segment);
+  }
+  return segments;
+}
+
+/** A log that cannot be read must not stop the shift, but it is said once. */
+function quietly(print, action) {
+  let told = false;
+  return (options) => {
+    try {
+      action(options);
+    } catch (error) {
+      if (!told) print(`night log unavailable: ${redact(error.message, { root })}`);
+      told = true;
+    }
+  };
+}
+
+/** The night wrote its report before the crew was done, so it is written once more. */
+function refreshReport(runDir, print) {
+  if (!existsSync(path.join(runDir, "public/report.md")) || !existsSync(ledgerOf(runDir))) return;
+  try {
+    writeReport(runDir);
+  } catch (error) {
+    print(`report not updated: ${redact(error.message, { root })}`);
+  }
+}
+
+function printPaths(runDir, print) {
+  const log = writeNightLog(runDir);
+  const report = path.join(runDir, "public/report.md");
+  print(`log: ${path.relative(root, log)}`);
+  print(`report: ${existsSync(report) ? path.relative(root, report) : "not written"}`);
+}
+
+/** `commands` maps a child name ("night", "crew") to a function giving its Node arguments. */
+export async function runShift({ runDir, commands, clock = realClock, signal, print = console.log, colour = false, graces = {}, pollMs = POLL_MS }) {
+  const lockDirectory = path.join(runDir, "shift-lock");
+  mkdirSync(lockDirectory, { recursive: true });
+  mkdirSync(path.join(runDir, "state"), { recursive: true });
+  const release = acquireLock(lockDirectory);
+  try {
+    if (isComplete(runDir)) throw new Error("this run is already complete; start a new one without --resume");
+    const limits = { ...GRACES, ...graces };
+    const past = readLines(shiftFile(runDir), { repair: true });
+    await waitForOldChildren(past, limits.oldChildMs);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    const shift = { runDir, commands, clock, print, graces: limits, controller, signal: controller.signal, segments: lastSegments(past), gaveUp: false };
+    const tell = quietly(print, storyPrinter(runDir, { write: print, colour }));
+    const timer = setInterval(tell, pollMs);
+    try {
+      await Promise.all(Object.keys(commands).map((name) => superviseChild(shift, name)));
+    } finally {
+      clearInterval(timer);
+      // Stops a surviving child when the other supervisor failed.
+      abort();
+      signal?.removeEventListener("abort", abort);
+    }
+    tell({ final: true });
+    refreshReport(runDir, print);
+    quietly(print, () => printPaths(runDir, print))();
+    if (shift.gaveUp) return { status: "gave-up" };
+    return { status: signal?.aborted ? "stopped" : "done" };
+  } finally {
+    release();
+  }
+}
+
+function openRun(values) {
+  if (values.resume) {
+    if (values["run-id"] || values.minutes || values["interval-seconds"]) throw new Error("--resume takes the run's original settings; only --no-repairs may be added");
+    if (!existsSync(runDirectory(values.resume))) throw new Error("no such run");
+    return values.resume;
+  }
+  const overrides = {};
+  if (values.minutes) overrides.durationMs = Number(values.minutes) * 60_000;
+  if (values["interval-seconds"]) overrides.intervalMs = Number(values["interval-seconds"]) * 1000;
+  return createRun(values["run-id"], overrides);
+}
+
+/** The crew gets what is left of the night, also when it is started again. */
+function crewMinutes(runDir) {
+  const left = loadIdentity(runDir).config.durationMs - observedMs(readLines(receiptsFile(runDir)));
+  return String(Math.max(1, Math.ceil(left / 60_000)));
+}
+
+function shiftCommands(runId, repairs) {
+  const script = (name) => path.join(root, "src", name);
+  const night = () => ["--import", STOP_WITH_PARENT, script("cli.mjs"), "night", "--resume", runId];
+  if (!repairs) return { night };
+  return { night, crew: () => [script("crew.mjs"), "run", runId, "--minutes", crewMinutes(runDirectory(runId))] };
+}
+
+async function main() {
+  const names = ["run-id", "resume", "minutes", "interval-seconds"];
+  const options = { ...Object.fromEntries(names.map((n) => [n, { type: "string" }])), "no-repairs": { type: "boolean" } };
+  const { values } = parseArgs({ options });
+  const runId = openRun(values);
+  console.log(`run ${runId}; Ctrl-C stops the shift, --resume ${runId} continues it`);
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.on("SIGINT", stop).on("SIGTERM", stop).on("SIGHUP", stop);
+  const { status } = await runShift({
+    runDir: runDirectory(runId),
+    commands: shiftCommands(runId, !values["no-repairs"]),
+    signal: controller.signal,
+    colour: process.stdout.isTTY === true,
+  });
+  if (status === "gave-up") process.exitCode = 2;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(redact(error.message, { root }));
+    process.exitCode = 2;
+  });
+}
