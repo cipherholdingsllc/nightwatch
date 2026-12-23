@@ -2,7 +2,7 @@
 
 NightWatch fixes your code overnight, and proves every fix.
 
-At night, two agents called Scout and Triage test the project and check any failure again before they report it. A repair crew of Picker, Fixer and Gatekeeper takes small SonarQube issues and turns them into pull requests. In the morning a person reads the results and decides what to merge.
+At night, two agents called Scout and Triage test the project and check any failure again before they report it. A repair crew of Picker, Fixer and Gatekeeper takes small SonarQube issues and turns them into pull requests. In the morning a person reads the results. The crew never merges; merging is decided outside the crew, by a person or under a rule a person has set.
 
 ## How one repair works
 
@@ -14,7 +14,7 @@ At night, two agents called Scout and Triage test the project and check any fail
 6. Gatekeeper pushes a branch and opens a pull request.
 7. Gatekeeper waits for SonarQube's verdict for that exact commit.
 8. If something fails, there is at most one more try, with the findings if SonarQube gave any.
-9. Then it stops and waits for a person.
+9. Then the crew is done with that repair; it never merges.
 
 ## Start it
 
@@ -79,6 +79,8 @@ How to see it in the log: `npm run log -- ID` shows `process stopped (last sign 
 - accept pending or unknown as passed
 - change tests or configuration
 
+Who merges: pull requests 1 and 2 were merged by Claude Code after the owner said yes to each one. During the night run `night2-20261223` (started 2026-12-23 at 03:36 local time) the owner allowed green pull requests of the repair crew to be merged without asking each time. Claude Code does this merging with a small script that runs outside NightWatch; the repair crew itself still cannot merge. The script merges only when the repair ledger is intact and says the repair is ready, the tests, the exam and SonarQube passed for that exact commit, the pull request still has that commit, it changes only files under `src/`, and, if the main branch has moved since the fix was tested, the unit tests and the exam pass again on the combined code. It stops merging if SonarQube does not pass on the main branch afterwards. Text inside the crew's pull requests says "A person merges" because that is the crew's default wording; in this night the merges were done as described here.
+
 ## Read the results
 
 ```sh
@@ -129,4 +131,4 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 
 ## Made with
 
-Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently.
+Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently. Claude Code also merged green pull requests as described above. The Devin GitHub app reviews pull requests in this repository automatically. It wrote none of the code. Its review of pull request 1 listed 10 possible issues.
