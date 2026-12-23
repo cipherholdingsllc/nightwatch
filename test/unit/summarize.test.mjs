@@ -156,7 +156,7 @@ describe("grouping", () => {
 });
 
 describe("parseFrame", () => {
-  const frame = (name, location = "a:1:2") => ({ name, location });
+  const frame = (name, location = "a") => ({ name, location });
 
   it("reads unusual frame lines", () => {
     const cases = [
@@ -199,31 +199,43 @@ describe("parseFrame", () => {
     assert.deepEqual(summary.groups.map((g) => g.frames[0]).sort(), ["  src/h.js", "at src/h.js"]);
   });
 
-  it("matches the pattern it replaced on random short lines", () => {
-    // The replaced pattern backtracks badly on long lines; it is here only as the reference.
-    const reference = /^\s*(?:at\s+)?(?:(.+?)\s+\()?((?:file:\/\/)?[^\s()]+?):\d+:\d+\)?\s*$/;
+  // Returns a function that gives the next random short line; the same seed gives the same lines.
+  const seededLines = (seed) => {
     const spaces = [" ", " ", " ", "\t", "\r", "\u2028", "\u2029", "\u00a0"];
     const words = ["at", "at", "(", "(", ")", "x", ":", "1", "a.js:1:2", "file:///w/b.js:3:4", "file://", ":5:6"];
-    let state = 20261223;
+    let state = seed;
     const random = (n) => {
       state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
       return Math.floor((state / 2 ** 32) * n);
     };
     const pick = (list) => list[random(list.length)];
-    const seen = { none: 0, unnamed: 0, blank: 0, at: 0, named: 0 };
-    for (let i = 0; i < 100_000; i += 1) {
+    return () => {
       let line = "";
       for (let n = random(10); n > 0; n -= 1) line += random(2) ? pick(spaces) : pick(words);
       // Without an ending like this, few lines would be frames at all.
       if (random(2)) line += pick(["(a:1:2)", "(a:1:2", "a:1:2", "(a:1:2) "]);
+      return line;
+    };
+  };
+  // The sort of answer expected, to show that the random lines cover every sort.
+  const kindOf = (expected) => {
+    if (!expected) return "none";
+    if (expected.name === undefined) return "unnamed";
+    if (expected.name.trim() === "") return "blank";
+    return expected.name === "at" ? "at" : "named";
+  };
+
+  it("matches the pattern it replaced on random short lines", () => {
+    // The replaced pattern backtracks badly on long lines; it is here only as the reference.
+    const reference = /^\s*(?:at\s+)?(?:(.+?)\s+\()?((?:file:\/\/)?[^\s()]+?):\d+:\d+\)?\s*$/;
+    const nextLine = seededLines(20261223);
+    const seen = { none: 0, unnamed: 0, blank: 0, at: 0, named: 0 };
+    for (let i = 0; i < 100_000; i += 1) {
+      const line = nextLine();
       const match = reference.exec(line);
       const expected = match ? { name: match[1], location: match[2] } : null;
       assert.deepEqual(parseFrame(line), expected, JSON.stringify(line));
-      if (!expected) seen.none += 1;
-      else if (expected.name === undefined) seen.unnamed += 1;
-      else if (expected.name.trim() === "") seen.blank += 1;
-      else if (expected.name === "at") seen.at += 1;
-      else seen.named += 1;
+      seen[kindOf(expected)] += 1;
     }
     for (const [kind, count] of Object.entries(seen)) assert.ok(count > 100, `${kind}: ${count}`);
   });

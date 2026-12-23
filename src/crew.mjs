@@ -373,8 +373,12 @@ async function observeStep(ctx, flight, state) {
   const { repairId } = flight;
   const { commit } = state;
   const { gatePollMs, maxGateWaitMs } = ctx.config.limits;
-  // Counted from the recorded push, so restarts do not extend the wait.
-  const since = Date.parse(lastOf(readLedger(ctx.ledger), repairId, "branch.pushed").at);
+  // Counted from the later of this commit's recorded push and pull request, so that a wait for a free
+  // place does not use up the limit. Only recorded times count, so restarts do not extend the wait.
+  const records = readLedger(ctx.ledger);
+  const ofCommit = (type) => lastOf(records, repairId, type, (r) => r.commit === commit);
+  // A later round updates the open pull request, so its commit has only the push.
+  const since = Math.max(...[ofCommit("branch.pushed"), ofCommit("pull.opened")].filter(Boolean).map((r) => Date.parse(r.at)));
   for (;;) {
     ensureRunning(ctx);
     const gate = await readGate(ctx, commit);
