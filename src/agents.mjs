@@ -9,6 +9,7 @@ import { AgentWorkflowRunner, FileWorkflowRunStore, OmegaRuntime, ProviderRegist
 import { appendLine, readSealed, root, treeHash, writeAtomic, writeSealed } from "./state.mjs";
 
 export const POLICY_ID = "nightwatch:deterministic-policy";
+export const MAX_SCOUT_ATTEMPTS = 3;
 const HANDOFF = /HANDOFF:([\w-]+):([0-9a-f]{64})/;
 const textOf = (content) => (typeof content === "string" ? content : JSON.stringify(content));
 
@@ -32,7 +33,8 @@ const policy = {
 export function runChild(task, { onSpawn, timeoutMs = 120_000, signal } = {}) {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve({ status: "inconclusive", measured: {}, failures: [], reason: "stopped" });
-    const child = spawn(process.execPath, ["--max-old-space-size=512", path.join(root, "src/worker.mjs")], { cwd: root, stdio: ["pipe", "pipe", "ignore"] });
+    // Detached so that Ctrl-C reaches only the scheduler: a worker killed first would look like a crashed task.
+    const child = spawn(process.execPath, ["--max-old-space-size=512", path.join(root, "src/worker.mjs")], { cwd: root, stdio: ["pipe", "pipe", "ignore"], detached: true });
     let output = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
@@ -127,24 +129,159 @@ export function paths(runDir, jobId) {
   };
 }
 
-/**
- * Executes or resumes one job. `journal` holds this run's prior records. An effect with an intent but
- * no recorded completion is held and never reissued.
- */
-export async function runJob({ runDir, job, journal, record, signal }) {
-  const files = paths(runDir, job.jobId);
-  const prior = journal.filter((entry) => entry.jobId === job.jobId);
-  if (prior.some((e) => e.type === "job.done" || e.type === "job.held")) throw new Error("HOLD: job is already closed");
-  const scratch = path.join(runDir, "state/scratch");
-  let scoutDigest = prior.find((e) => e.type === "scout.done")?.digest;
-  const matches = (body) => body.jobId === job.jobId && body.tree === job.tree;
-  const event = (entry) => appendLine(path.join(runDir, "state/events.jsonl"), { jobId: job.jobId, ...entry });
-  let hold;
-  const held = (reason) => {
-    hold = reason;
-    return { held: reason };
-  };
+const checkpointKey = (phase, completed) => `${phase}:${completed}`;
 
+/** One job's working state. After a stop nothing more is written, so disk looks exactly as after a crash. */
+function jobContext({ runDir, job, journal, record, signal }) {
+  const prior = journal.filter((entry) => entry.jobId === job.jobId);
+  const context = {
+    job,
+    signal,
+    prior,
+    files: paths(runDir, job.jobId),
+    scratch: path.join(runDir, "state/scratch"),
+    scoutDigest: prior.find((e) => e.type === "scout.done")?.digest,
+    triageDigest: prior.find((e) => e.type === "triage.done")?.digest,
+    checkpoints: new Set(prior.filter((e) => e.type === "checkpoint").map((e) => checkpointKey(e.phase, e.completed))),
+    hold: undefined,
+    stopped: false,
+  };
+  context.record = (entry) => {
+    if (!context.stopped) record(entry);
+  };
+  context.event = (entry) => {
+    if (!context.stopped) appendLine(path.join(runDir, "state/events.jsonl"), { jobId: job.jobId, ...entry });
+  };
+  return context;
+}
+
+const countPrior = (context, type) => context.prior.filter((e) => e.type === type).length;
+
+function held(context, reason) {
+  context.hold = reason;
+  return { held: reason };
+}
+
+function stopJob(context) {
+  context.stopped = true;
+  return { held: "stopped" };
+}
+
+/** Runs a task; a stop that arrives before or during it silences the job from that moment. */
+async function interruptible(context, work) {
+  if (context.signal?.aborted) return stopJob(context);
+  const onAbort = () => stopJob(context);
+  context.signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await work();
+  } finally {
+    context.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+const spawnRecorder = (context) => (pid) => context.record({ type: "child", jobId: context.job.jobId, pid });
+
+/** True when a sealed file holds this job's result for this tree and exactly this task. */
+const sealedForJob = ({ job }, sealed) => sealed.state === "valid" && sealed.body.jobId === job.jobId && sealed.body.tree === job.tree && isDeepStrictEqual(sealed.body.task, job.task);
+
+const handoff = (context, digest) => ({ handoff: `HANDOFF:${context.job.jobId}:${digest}` });
+
+function acknowledgeScout(context, digest) {
+  context.record({ type: "scout.done", jobId: context.job.jobId, digest });
+  context.scoutDigest = digest;
+  return handoff(context, digest);
+}
+
+function adoptCompleted(context, digest) {
+  const existing = readSealed(context.files.result);
+  if (!sealedForJob(context, existing) || existing.digest !== digest) return held(context, `completed scout result is ${existing.state === "missing" ? "missing" : "stale"}`);
+  const intents = countPrior(context, "scout.intent");
+  if (intents === 0) return held(context, "completed scout result has no intent");
+  if (intents > MAX_SCOUT_ATTEMPTS) return held(context, "completed scout result has too many attempts");
+  context.event({ type: "adopted", agent: "scout" });
+  return handoff(context, digest);
+}
+
+/** Runs the Scout task; `earlier` counts the attempts that were interrupted. */
+function runScout(context, earlier) {
+  const { job, signal } = context;
+  return interruptible(context, async () => {
+    // A crash may already have left the retry record without its intent.
+    if (countPrior(context, "scout.retry") < earlier) context.record({ type: "scout.retry", jobId: job.jobId, attempt: earlier + 1, reason: "interrupted" });
+    context.record({ type: "scout.intent", jobId: job.jobId });
+    const result = await runChild(job.task, { signal, onSpawn: spawnRecorder(context) });
+    if (context.stopped) return { held: "stopped" };
+    return acknowledgeScout(context, writeSealed(context.files.result, { jobId: job.jobId, tree: job.tree, task: job.task, result }));
+  });
+}
+
+function resumeScout(context, earlier) {
+  const existing = readSealed(context.files.result);
+  if (sealedForJob(context, existing)) {
+    // The work was finished and only its acknowledgement was lost.
+    const next = acknowledgeScout(context, existing.digest);
+    context.event({ type: "adopted", agent: "scout" });
+    return next;
+  }
+  if (earlier >= MAX_SCOUT_ATTEMPTS) return held(context, `scout task was interrupted ${earlier} times; not run again`);
+  // Safe to repeat: a pure function of its saved seed, sealed only by us, no recorded child alive, scratch wiped.
+  return runScout(context, earlier);
+}
+
+function scoutTask(context, jobId) {
+  if (jobId !== context.job.jobId) return held(context, "scout received a different job");
+  if (treeHash() !== context.job.tree) return held(context, "source tree changed before the scout task");
+  if (countPrior(context, "scout.done") > 1) return held(context, "duplicate scout records");
+  const done = context.prior.find((e) => e.type === "scout.done");
+  if (done) return adoptCompleted(context, done.digest);
+  const earlier = countPrior(context, "scout.intent");
+  return earlier > 0 ? resumeScout(context, earlier) : runScout(context, 0);
+}
+
+function verifySuspects(context, evidence, digest) {
+  const { job, signal, scratch } = context;
+  return interruptible(context, async () => {
+    context.event({ type: "handoff", from: "scout", to: "triage", digest });
+    // Verification is read-only, so it may safely be repeated after a crash.
+    context.record({ type: "triage.intent", jobId: job.jobId });
+    if (job.triagePauseMs) await new Promise((resolve) => setTimeout(resolve, job.triagePauseMs)); // recovery demonstration only
+    const triage = await classify(evidence.body.result, (unit) => runChild(dispatchTask(unit, scratch), { signal, onSpawn: spawnRecorder(context) }));
+    if (context.stopped) return { held: "stopped" };
+    const sealed = writeSealed(context.files.triage, { jobId: job.jobId, tree: job.tree, scoutDigest: digest, ...triage });
+    context.record({ type: "triage.done", jobId: job.jobId, digest: sealed, outcome: triage.outcome });
+    context.triageDigest = sealed;
+    return { outcome: triage.outcome };
+  });
+}
+
+/** Adopts a triage that was already sealed; undefined means it still has to be done. */
+function finishedTriage(context, scoutDigest) {
+  const { jobId, tree } = context.job;
+  const sealed = readSealed(context.files.triage);
+  const bound = sealed.state === "valid" && sealed.body.jobId === jobId && sealed.body.tree === tree && sealed.body.scoutDigest === scoutDigest;
+  const done = context.prior.find((e) => e.type === "triage.done");
+  if (done && !(bound && done.digest === sealed.digest)) return held(context, `completed triage result is ${sealed.state === "missing" ? "missing" : "stale"}`);
+  if (!bound) return undefined;
+  const { outcome } = sealed.body;
+  if (!done) {
+    // Only the acknowledgement was lost.
+    context.record({ type: "triage.done", jobId, digest: sealed.digest, outcome, recovered: true });
+    context.triageDigest = sealed.digest;
+  }
+  context.event({ type: "adopted", agent: "triage" });
+  return { outcome };
+}
+
+function triageTask(context, jobId, digest) {
+  if (context.stopped) return { held: "stopped" };
+  if (context.hold) return { held: context.hold };
+  const evidence = readSealed(context.files.result);
+  const trusted = jobId === context.job.jobId && sealedForJob(context, evidence) && evidence.digest === digest && digest === context.scoutDigest;
+  if (!trusted || treeHash() !== context.job.tree) return held(context, "handoff evidence is missing or stale");
+  return finishedTriage(context, digest) ?? verifySuspects(context, evidence, digest);
+}
+
+function jobTools(context) {
   const tools = new ToolRegistry();
   tools.register({
     name: "run_task",
@@ -152,26 +289,7 @@ export async function runJob({ runDir, job, journal, record, signal }) {
     mutating: true,
     inputSchema: { type: "object", properties: { jobId: { type: "string" } }, required: ["jobId"] },
     async execute({ jobId }) {
-      if (jobId !== job.jobId) return held("scout received a different job");
-      if (treeHash() !== job.tree) return held("source tree changed before the scout task");
-      const count = (type) => prior.filter((e) => e.type === type).length;
-      if (count("scout.intent") > 1 || count("scout.done") > 1) return held("duplicate scout records");
-      const done = prior.find((e) => e.type === "scout.done");
-      const existing = readSealed(files.result);
-      if (done) {
-        if (existing.state !== "valid" || existing.digest !== done.digest || !matches(existing.body) || !isDeepStrictEqual(existing.body.task, job.task)) return held(`completed scout result is ${existing.state === "missing" ? "missing" : "stale"}`);
-        if (count("scout.intent") !== 1) return held("completed scout result has no intent");
-        event({ type: "adopted", agent: "scout" });
-        return { handoff: `HANDOFF:${jobId}:${existing.digest}` };
-      }
-      if (prior.some((e) => e.type === "scout.intent")) return held("scout task was in flight with unknown outcome; not reissued");
-      record({ type: "scout.intent", jobId });
-      const result = await runChild(job.task, { signal, onSpawn: (pid) => record({ type: "child", jobId, pid }) });
-      if (signal?.aborted) return held("stopped while the task was running");
-      const digest = writeSealed(files.result, { jobId, tree: job.tree, task: job.task, result });
-      record({ type: "scout.done", jobId, digest });
-      scoutDigest = digest;
-      return { handoff: `HANDOFF:${jobId}:${digest}` };
+      return scoutTask(context, jobId);
     },
   });
   tools.register({
@@ -180,47 +298,75 @@ export async function runJob({ runDir, job, journal, record, signal }) {
     mutating: true,
     inputSchema: { type: "object", properties: { jobId: { type: "string" }, digest: { type: "string" } }, required: ["jobId", "digest"] },
     async execute({ jobId, digest }) {
-      if (hold) return { held: hold };
-      const evidence = readSealed(files.result);
-      if (jobId !== job.jobId || evidence.state !== "valid" || evidence.digest !== digest || digest !== scoutDigest || !matches(evidence.body) || !isDeepStrictEqual(evidence.body.task, job.task) || treeHash() !== job.tree) return held("handoff evidence is missing or stale");
-      event({ type: "handoff", from: "scout", to: "triage", digest });
-      // Verification is read-only, so it may safely be repeated after a crash.
-      record({ type: "triage.intent", jobId });
-      if (job.triagePauseMs) await new Promise((resolve) => setTimeout(resolve, job.triagePauseMs)); // recovery demonstration only
-      const triage = await classify(evidence.body.result, (unit) => runChild(dispatchTask(unit, scratch), { signal, onSpawn: (pid) => record({ type: "child", jobId, pid }) }));
-      if (signal?.aborted) return held("stopped during verification");
-      const sealed = writeSealed(files.triage, { jobId, tree: job.tree, scoutDigest: digest, ...triage });
-      record({ type: "triage.done", jobId, digest: sealed, outcome: triage.outcome });
-      return { outcome: triage.outcome };
+      return triageTask(context, jobId, digest);
     },
   });
+  return tools;
+}
 
-  mkdirSync(scratch, { recursive: true });
-  writeAtomic(files.job, JSON.stringify(job));
-  const store = new FileWorkflowRunStore(files.checkpoints);
+/** Journals a checkpoint once: a resumed complete workflow writes its finished checkpoint again. */
+function recordCheckpoint(context, { phase, completedNodeIds }, extra = {}) {
+  const key = checkpointKey(phase, completedNodeIds);
+  if (context.checkpoints.has(key)) return;
+  context.checkpoints.add(key);
+  context.record({ type: "checkpoint", jobId: context.job.jobId, phase, completed: completedNodeIds, ...extra });
+}
+
+/** Runs the Omega workflow, resuming from its latest superstep checkpoint if there is one. */
+async function runWorkflow(context) {
+  const { job } = context;
+  const store = new FileWorkflowRunStore(context.files.checkpoints);
   const runId = `nw-${job.jobId}`;
   const input = { input: `JOB:${job.jobId}` };
   const saved = await store.get(runId);
-  const checkpoint = saved?.run.checkpoints?.filter((c) => c.phase === "after_superstep").at(-1);
+  const stored = saved?.run.checkpoints ?? [];
+  // A kill between the Omega store and the journal loses only the record, which the store still has.
+  for (const cp of stored) recordCheckpoint(context, cp, { recovered: true });
+  const checkpoint = stored.filter((c) => c.phase === "after_superstep").at(-1);
   let first = !saved;
   const runner = new AgentWorkflowRunner({
-    runtime: new OmegaRuntime({ providers: new ProviderRegistry().register(policy), tools }),
+    runtime: new OmegaRuntime({ providers: new ProviderRegistry().register(policy), tools: jobTools(context) }),
     agents: AGENTS,
     journal: false,
     durability: "sync",
-    onEvent: (e) => event({ type: "omega", kind: e.kind, nodeId: e.nodeId }),
-    onCheckpoint: async (cp, context) => {
+    onEvent: (e) => context.event({ type: "omega", kind: e.kind, nodeId: e.nodeId }),
+    onCheckpoint: async (cp, run) => {
+      if (context.stopped) return;
       const now = new Date().toISOString();
-      await store.appendCheckpoint({ workflow: WORKFLOW, input, runId, workflowId: context.workflowId, traceId: context.traceId, status: cp.phase === "finished" ? "succeeded" : "running", startedAt: now, endedAt: now, supersteps: cp.superstep, checkpoint: cp, isFirst: first });
+      await store.appendCheckpoint({ workflow: WORKFLOW, input, runId, workflowId: run.workflowId, traceId: run.traceId, status: cp.phase === "finished" ? "succeeded" : "running", startedAt: now, endedAt: now, supersteps: cp.superstep, checkpoint: cp, isFirst: first });
       first = false;
-      record({ type: "checkpoint", jobId: job.jobId, phase: cp.phase, completed: cp.completedNodeIds });
+      recordCheckpoint(context, cp);
     },
   });
-  if (checkpoint) event({ type: "resume-from-checkpoint", completed: checkpoint.completedNodeIds });
-  const output = checkpoint ? await runner.resume(WORKFLOW, input, { checkpoint, runId }) : await runner.run(WORKFLOW, input);
-  const finished = readSealed(files.triage);
-  if (!hold && (output.status !== "succeeded" || finished.state !== "valid")) hold = `Omega workflow ended ${output.status} without sealed triage`;
-  if (hold) record({ type: "job.held", jobId: job.jobId, reason: hold });
-  else record({ type: "job.done", jobId: job.jobId, outcome: finished.body.outcome });
-  return hold ? { status: "held", reason: hold } : { status: "done", outcome: finished.body.outcome };
+  if (checkpoint) context.event({ type: "resume-from-checkpoint", completed: checkpoint.completedNodeIds });
+  return checkpoint ? runner.resume(WORKFLOW, input, { checkpoint, runId }) : runner.run(WORKFLOW, input);
+}
+
+/** Records how the job ended: done only with a sealed triage, otherwise held. */
+function closeJob(context, output) {
+  const { jobId } = context.job;
+  const finished = readSealed(context.files.triage);
+  let reason = context.hold;
+  if (!reason && (output.status !== "succeeded" || finished.state !== "valid")) reason = `Omega workflow ended ${output.status} without sealed triage`;
+  // A workflow resumed after triage never calls the tool, so the digest is compared here too.
+  if (!reason && finished.digest !== context.triageDigest) reason = "completed triage result is stale";
+  if (reason) {
+    context.record({ type: "job.held", jobId, reason });
+    return { status: "held", reason };
+  }
+  context.record({ type: "job.done", jobId, outcome: finished.body.outcome });
+  return { status: "done", outcome: finished.body.outcome };
+}
+
+/**
+ * Executes or resumes one job. `journal` holds this run's prior records. Finished work is adopted, never
+ * repeated; an interrupted Scout task is run again up to MAX_SCOUT_ATTEMPTS, and each repeat is recorded.
+ */
+export async function runJob({ runDir, job, journal, record, signal }) {
+  const context = jobContext({ runDir, job, journal, record, signal });
+  if (context.prior.some((e) => e.type === "job.done" || e.type === "job.held")) throw new Error("HOLD: job is already closed");
+  mkdirSync(context.scratch, { recursive: true });
+  writeAtomic(context.files.job, JSON.stringify(job));
+  const output = await runWorkflow(context);
+  return context.stopped ? { status: "stopped" } : closeJob(context, output);
 }

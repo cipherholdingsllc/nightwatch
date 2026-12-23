@@ -135,6 +135,130 @@ describe("proof and local quality", () => {
     });
   }
 
+  const jobId = "job-00000";
+  const workflow = (kind, nodeId) => ({ jobId, type: "omega", kind: `workflow.${kind}`, ...(nodeId ? { nodeId } : {}) });
+  const cutPass = () => [workflow("started"), workflow("superstep.started"), workflow("step.started", "scout")];
+  const retry = (attempt) => ({ type: "scout.retry", jobId, attempt, reason: "interrupted" });
+  /** The crashed first segment never wrote a stop; the second one finished the run. */
+  const restart = (state) => {
+    const [start, ...rest] = state.receipts;
+    state.receipts = [start, { ...start, segment: 2 }, ...rest.map((r) => ({ ...r, segment: 2 }))];
+  };
+  /** One interrupted attempt, without a child record, per retry number. */
+  const interrupted = (...attempts) => (state) => {
+    state.journal.splice(1, 0, ...attempts.flatMap((attempt) => [{ type: "scout.intent", jobId }, retry(attempt)]));
+    state.events.unshift(...attempts.flatMap(cutPass));
+  };
+  const lostAcknowledgement = (state) => {
+    const at = state.events.findIndex((e) => e.kind === "workflow.step.started");
+    state.events.splice(at + 1, 0, { jobId, type: "adopted", agent: "scout" });
+    state.events.unshift(...cutPass());
+  };
+
+  for (const [name, edit, retries] of [
+    ["an interrupted-then-retried scout", interrupted(2), 1],
+    ["a lost acknowledgement that was adopted", lostAcknowledgement, 0],
+    ["an interruption before the first scout.intent", (state) => state.events.unshift(workflow("started")), 0],
+  ]) {
+    it(`accepts ${name}`, () => {
+      const { runDir } = synthetic({
+        edit(state) {
+          edit(state);
+          restart(state);
+        },
+      });
+      assert.deepEqual(assessRun(runDir).problems, []);
+      assert.equal(verifyRun(runDir)[0].scoutRetries, retries);
+    });
+  }
+
+  const afterDone = (state) => {
+    const at = state.journal.findIndex((e) => e.type === "scout.done");
+    state.journal.splice(at + 1, 0, retry(2), { type: "scout.intent", jobId });
+    state.events.unshift(...cutPass());
+  };
+  for (const [name, edit] of [
+    [
+      "a second intent without a retry",
+      (state) => {
+        state.journal.splice(1, 0, { type: "scout.intent", jobId });
+        state.events.unshift(...cutPass());
+      },
+    ],
+    [
+      "a retry without a second intent",
+      (state) => {
+        state.journal.splice(3, 0, retry(2));
+        state.events.unshift(...cutPass());
+      },
+    ],
+    ["a retry after scout.done", afterDone],
+    ["more than two retries", interrupted(2, 3, 4)],
+    ["a wrong attempt number", interrupted(3)],
+  ]) {
+    it(`rejects ${name}`, () => {
+      const { runDir } = synthetic({ edit });
+      assert.equal(verifyRun(runDir)[0].proof, "STALE");
+    });
+  }
+
+  const markRecovered = (state, match) => (state.journal.find(match).recovered = true);
+  const secondCheckpoint = (e) => e.phase === "after_superstep" && e.completed.length === 2;
+  const resumed = (...completed) => ({ jobId, type: "resume-from-checkpoint", completed });
+  const recoveredCheckpoint = (state) => {
+    markRecovered(state, secondCheckpoint);
+    state.events.push(resumed("scout", "triage"), workflow("started"), workflow("checkpointed"), workflow("finished"));
+  };
+  const adoptedTriage = (state) => {
+    markRecovered(state, (e) => e.type === "triage.done");
+    state.events.splice(state.events.findIndex((e) => e.nodeId === "triage" && e.kind === "workflow.step.finished") + 1);
+    state.events.push(
+      resumed("scout"),
+      workflow("started"),
+      workflow("superstep.started"),
+      workflow("step.started", "triage"),
+      { jobId, type: "adopted", agent: "triage" },
+      workflow("step.finished", "triage"),
+      workflow("checkpointed"),
+      workflow("checkpointed"),
+      workflow("finished"),
+    );
+  };
+  const recoveredHeartbeat = (state) => (state.receipts.find((r) => r.type === "heartbeat").recovered = true);
+
+  for (const [name, edit] of [
+    ["a recovered heartbeat", recoveredHeartbeat],
+    ["a recovered checkpoint", recoveredCheckpoint],
+    ["an adopted triage", adoptedTriage],
+  ]) {
+    it(`accepts ${name}`, () => {
+      const { runDir } = synthetic({
+        edit(state) {
+          restart(state);
+          edit(state);
+        },
+      });
+      assert.deepEqual(assessRun(runDir).problems, []);
+      assert.equal(verifyRun(runDir)[0].proof, "PROVEN");
+    });
+  }
+
+  it("reports a recovered record without a restart", () => {
+    const marked = (state) => markRecovered(state, (e) => e.type === "scout.done");
+    const unmarkable = (state) => {
+      restart(state);
+      marked(state);
+    };
+    for (const edit of [recoveredHeartbeat, (state) => markRecovered(state, secondCheckpoint), unmarkable]) {
+      assert.deepEqual(assessRun(synthetic({ edit }).runDir).problems, ["a recovered record without a restart"]);
+    }
+  });
+
+  it("reports a job that restarted more often than the run did", () => {
+    const { runDir } = synthetic({ edit: interrupted(2) });
+    assert.deepEqual(assessRun(runDir).problems, ["a job restarted more often than the run did"]);
+  });
+
   it("keeps time status apart from a failed or inconclusive final suite", () => {
     const assessed = assessRun(synthetic({ suiteStatus: "inconclusive", finalCheck: "inconclusive" }).runDir);
     assert.equal(assessed.status, "COMPLETE");

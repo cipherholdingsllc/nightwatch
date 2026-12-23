@@ -53,6 +53,13 @@ describe("TAP", () => {
     assert.equal(summarize("").status, "malformed");
     assert.equal(summarize("Bail out! broken\n1..0\n").status, "malformed");
   });
+
+  it("flags an unterminated diagnostic block", () => {
+    // The plan comes first: an open block swallows every line after it.
+    const summary = summarize("1..1\nok 1 - a\n  ---\n  duration_ms: 1\n");
+    assert.equal(summary.status, "malformed");
+    assert.deepEqual(summary.problems, ["unterminated diagnostic block"]);
+  });
 });
 
 describe("JUnit", () => {
@@ -74,6 +81,25 @@ describe("JUnit", () => {
   it("does not throw on an out-of-range character reference", () => {
     assert.equal(summarize('<testsuite><testcase name="&#99999999;"/></testsuite>').status, "ok");
   });
+
+  it("keeps the failure type and groups by it", () => {
+    const summary = summarize(
+      '<testsuite><testcase name="a"><failure type="ValidationError" message="bad"/></testcase><testcase name="a"><failure type="TimeoutError" message="bad"/></testcase></testsuite>',
+    );
+    assert.deepEqual(summary.groups.map((g) => g.errorType).sort(), ["TimeoutError", "ValidationError"]);
+  });
+
+  it("defaults a missing failure type to Error", () => {
+    const summary = summarize('<testsuite><testcase name="a"><failure message="bad"/></testcase></testsuite>');
+    assert.equal(summary.groups[0].errorType, "Error");
+  });
+
+  it("reads a stack from CDATA and the text around it", () => {
+    const stack = "at before (/r/src/before.js:1:1)\n<![CDATA[at Box<T&U>.open (/r/src/box.js:2:2)\n]]>at after (/r/src/after.js:3:3)";
+    const summary = summarize('<testsuite><testcase name="a"><failure>' + stack + "</failure></testcase></testsuite>");
+    assert.equal(summary.status, "ok");
+    assert.deepEqual(summary.groups[0].frames, ["before src/before.js", "Box<T&U>.open src/box.js", "after src/after.js"]);
+  });
 });
 
 describe("grouping", () => {
@@ -87,6 +113,14 @@ describe("grouping", () => {
   it("keeps different tests, types, messages and frames apart", () => {
     const variants = [base, { ...base, testId: "u" }, { ...base, errorType: "F" }, { ...base, message: "refused" }, { ...base, stack: "at go (/x/1/src/b.js:1:1)" }];
     assert.equal(new Set(variants.map((v) => signatureOf(v).signature)).size, variants.length);
+  });
+
+  it("replaces UUIDs in either case", () => {
+    const lower = "deadbeef-cafe-babe-face-decafbadfeed";
+    const other = "facefeed-dead-beef-abcd-cafebabedeed";
+    assert.equal(normalizeMessage("user " + lower + " missing"), "user <uuid> missing");
+    assert.equal(normalizeMessage("user " + lower.toUpperCase() + " missing"), "user <uuid> missing");
+    assert.equal(signatureOf({ ...base, message: lower }).signature, signatureOf({ ...base, message: other }).signature);
   });
 
   it("drops dependency and runtime frames", () => {

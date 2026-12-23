@@ -1,5 +1,5 @@
 // Acknowledged (fsync'd) local writes, the journal, the writer lock and the source tree identity.
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, truncateSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, truncateSync, writeSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256 } from "./summarize.mjs";
@@ -81,15 +81,43 @@ export function isAlive(pid) {
   }
 }
 
+const LOCK_HELD = "HOLD: another writer holds this run (or the lock is unreadable)";
+
+/** Temporary lock files of killed writers; a living writer may still be about to link its own. */
+function removeDeadTemporaries(directory) {
+  for (const name of readdirSync(directory)) {
+    const pid = Number(/^writer\.lock\.(\d+)\.new$/.exec(name)?.[1]);
+    if (pid > 0 && !isAlive(pid)) rmSync(path.join(directory, name), { force: true });
+  }
+}
+
+function removeStaleLock(file) {
+  const holder = Number(readFileSync(file, "utf8"));
+  if (!Number.isInteger(holder) || holder <= 0 || isAlive(holder)) throw new Error(LOCK_HELD);
+  renameSync(file, `${file}.stale-${process.pid}`); // only one contender can rename it
+  rmSync(`${file}.stale-${process.pid}`);
+}
+
+/** The lock appears with its PID already in it: a link is atomic and fails if the lock exists. */
+function createLock(file) {
+  const temporary = `${file}.${process.pid}.new`;
+  rmSync(temporary, { force: true }); // a reused PID must not write into a file that is still linked
+  writeSynced(temporary, String(process.pid), "wx");
+  try {
+    linkSync(temporary, file);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    throw new Error(LOCK_HELD, { cause: error });
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
 export function acquireLock(directory) {
   const file = path.join(directory, "writer.lock");
-  if (existsSync(file)) {
-    const holder = Number(readFileSync(file, "utf8"));
-    if (!Number.isInteger(holder) || holder <= 0 || isAlive(holder)) throw new Error("HOLD: another writer holds this run (or the lock is unreadable)");
-    renameSync(file, `${file}.stale-${process.pid}`); // only one contender can rename it
-    rmSync(`${file}.stale-${process.pid}`);
-  }
-  writeSynced(file, String(process.pid), "wx");
+  removeDeadTemporaries(directory);
+  if (existsSync(file)) removeStaleLock(file);
+  createLock(file);
   return () => rmSync(file, { force: true });
 }
 

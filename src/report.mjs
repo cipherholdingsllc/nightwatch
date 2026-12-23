@@ -69,6 +69,24 @@ function telemetryProblems(receipts, journal) {
   return [...problems];
 }
 
+const RECOVERABLE = new Set(["checkpoint", "triage.done", "heartbeat"]);
+
+/** Only a restart restores bookkeeping, and a lost heartbeat is written right after its start receipt. */
+function recoveryProblems(records, receipts) {
+  const restarted = new Set(receipts.map((r) => r.segment)).size > 1;
+  const unexplained = (r) => r.recovered !== undefined && !(restarted && r.recovered === true && RECOVERABLE.has(r.type));
+  const misplaced = (r, i) => r.type === "heartbeat" && r.recovered === true && !(r.segment > 1 && receipts[i - 1]?.type === "start" && receipts[i - 1].segment === r.segment);
+  return [...records, ...receipts].some(unexplained) || receipts.some(misplaced) ? ["a recovered record without a restart"] : [];
+}
+
+/** A process start resumes a job at most once, so more workflow starts than segments is unexplained. */
+function restartedTooOften(events, receipts) {
+  const segments = receipts.filter((r) => r.type === "start").length;
+  const starts = new Map();
+  for (const e of events.filter((entry) => entry.kind === "workflow.started")) starts.set(e.jobId, (starts.get(e.jobId) ?? 0) + 1);
+  return [...starts.values()].some((count) => count > segments);
+}
+
 /** Recomputes local quality from disk. CLEAN says nothing about authenticity or external quality. */
 export function assessRun(runDir) {
   const identity = loadIdentity(runDir);
@@ -79,10 +97,11 @@ export function assessRun(runDir) {
   const stop = receipts.findLast((r) => r.type === "stop");
   const stopped = stop && receipts.at(-1) === stop;
   const total = observedMs(receipts);
-  const problems = [...identityProblems(runDir, identity), ...telemetryProblems(receipts, journal), ...historyProblems(runDir, journal)];
+  const problems = [...identityProblems(runDir, identity), ...telemetryProblems(receipts, journal), ...historyProblems(runDir, journal), ...recoveryProblems([...journal, ...readLines(eventsFile(runDir))], receipts)];
   const check = (bad, problem) => bad && problems.push(problem);
   check(receipts.some((r) => r.type === "start" && r.identity !== identityDigest(identity)), "run identity changed between segments");
   check(jobs.length === 0, "no jobs ran");
+  check(restartedTooOften(readLines(eventsFile(runDir)), receipts), "a job restarted more often than the run did");
   check(jobs.some((j) => j.proof !== "PROVEN"), "some jobs are held, stale, missing or unfinished");
   const proven = jobs.filter((j) => j.proof === "PROVEN");
   check(proven.some((j) => j.triage.outcome === "inconclusive" || j.triage.verdicts.some((v) => v.verdict === "inconclusive")), "inconclusive evidence");
@@ -165,6 +184,7 @@ export function buildReport(runDir, { sonarFile, revision } = {}) {
     `- labelled control jobs: ${proven.filter((j) => j.kind === "control").length}`,
     `- job outcomes: clean sample ${outcome("clean-sample")}, with failures ${outcome("failures")}, inconclusive ${outcome("inconclusive")}`,
     `- scout task attempts: ${jobs.reduce((n, j) => n + j.scoutRuns, 0)}`,
+    `- interrupted scout tasks safely run again: ${proven.reduce((n, j) => n + j.scoutRetries, 0)}`,
     "",
     "## Findings",
     findings.length === 0 ? "None observed." : findings.slice(0, 20).map(describe).join("\n"),
