@@ -1,4 +1,5 @@
-// The only GitHub operations the repair crew has: read, and open a pull request. No merge, push or delete.
+// The only GitHub operations the repair crew has: read (also how many of its pull requests are open),
+// and open a pull request. No merge, push or delete.
 import { cleanEnv, redact, runCommand } from "./process.mjs";
 
 const SONAR_APP = "sonarqubecloud";
@@ -72,16 +73,36 @@ async function readBaseCommit(context) {
   return answer?.ref === `refs/heads/${baseBranch}` && SHA.test(sha) ? sha : fail("unexpected base branch");
 }
 
-async function readPull(context, branch) {
-  checkBranch(branch);
+/** One page of open pull requests into the base branch. */
+async function listPulls(context, filter = {}) {
   const { repository, baseBranch } = context;
-  const [owner] = repository.split("/");
-  const query = new URLSearchParams({ state: "open", head: `${owner}:${branch}`, base: baseBranch, per_page: "100" });
+  const query = new URLSearchParams({ state: "open", ...filter, base: baseBranch, per_page: "100" });
   const pulls = await api(context, [`repos/${repository}/pulls?${query}`]);
   if (!Array.isArray(pulls) || !pulls.every(isObject)) fail("unexpected pull request list");
-  const same = (name) => name?.toLowerCase() === repository.toLowerCase();
-  const found = pulls.find((p) => p.state === "open" && p.head?.ref === branch && same(p.head?.repo?.full_name) && p.base?.ref === baseBranch);
+  return pulls;
+}
+
+/** Open, into the base branch, and from a branch of this repository itself. */
+function isOwnOpen({ repository, baseBranch }, pull) {
+  return pull.state === "open" && pull.base?.ref === baseBranch && pull.head?.repo?.full_name?.toLowerCase() === repository.toLowerCase();
+}
+
+async function readPull(context, branch) {
+  checkBranch(branch);
+  const [owner] = context.repository.split("/");
+  const pulls = await listPulls(context, { head: `${owner}:${branch}` });
+  const found = pulls.find((p) => p.head?.ref === branch && isOwnOpen(context, p));
   return found ? pullShape(found) : undefined;
+}
+
+async function countPulls(context) {
+  const pulls = await listPulls(context);
+  // With a full page, more could be out of sight.
+  if (pulls.length >= 100) fail("too many open pull requests to count");
+  // An entry that cannot be told apart must not pass as "not ours". A deleted fork has a null repo.
+  const readable = (p) => typeof p.state === "string" && typeof p.head?.ref === "string" && typeof p.base?.ref === "string" && (p.head.repo === null || typeof p.head.repo?.full_name === "string");
+  if (!pulls.every(readable)) fail("unexpected pull request");
+  return pulls.filter((p) => p.head.ref.startsWith("nightwatch/") && isOwnOpen(context, p)).length;
 }
 
 async function createPull(context, { branch, title, body }) {
@@ -103,6 +124,7 @@ export function createGitHub({ repository, baseBranch, gh = "gh", run = runComma
     baseCommit: () => readBaseCommit(context),
     gate: (commit) => readGate(context, commit),
     findPull: (branch) => readPull(context, branch),
+    openPullCount: () => countPulls(context),
     openPull: (pull) => createPull(context, pull),
   });
 }
