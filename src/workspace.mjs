@@ -215,11 +215,18 @@ function askGate(context, { branch, commit: sha, repairId }) {
   if (verdict !== "allow") throw new Error(`HOLD: push not allowed: ${reasons.join("; ")}`);
 }
 
+/** The gate approved the configured repository, so the push must really go there. */
+async function checkOrigin(context) {
+  const result = await runGit(context, ["config", "-z", "--get-regexp", "^remote\\.origin\\.(push)?url$"]);
+  if (result.code !== 0 || result.stdout !== `remote.origin.url\n${context.remoteUrl}\0`) throw new Error("HOLD: the origin of the clone is not the configured remote");
+}
+
 async function push(context, request) {
   askGate(context, request);
   const { branch, commit: sha } = request;
   const state = await trustedState(context);
   if (sha !== state.head) throw new Error("HOLD: not the commit of this workspace");
+  await checkOrigin(context);
   const remote = await remoteHead(context, branch);
   if (remote === sha) return { pushed: false, already: true };
   if (remote) {

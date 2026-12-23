@@ -46,7 +46,7 @@ kill -9 PID...
 npm run shift -- --resume ID
 ```
 
-If you kill only the test night or only the crew, the shift starts it again.
+If you kill only the test night or only the crew, the shift starts it again. When the test night is already complete but a repair is still open, `--resume` starts only the crew, for at least one minute; it finishes the step it is on, and the same command continues the repair if it is still open. A shift exits with 1 when its night was NOT CLEAN and with 2 when it gave up or could not start.
 
 Pressing Ctrl-C leaves the same state on disk as a crash.
 
@@ -123,6 +123,7 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 - The hash chains of the journal, the receipts and the repair ledger notice edits, removals, swaps and a journal cut after a receipt. They do not notice a cut of the last receipts, or somebody who rewrites everything. Digests and chains are not signatures.
 - The exam covers the summarizer, not the whole program.
 - Only small issues are tried.
+- The project's tests run the changed code with the rights of the person who started NightWatch. The patch guard checks the text of a change, not what it does when it runs; a separate user or machine is the way to isolate it.
 - A Scout task gets only a few attempts. If all are interrupted, the job is held.
 - Only a limited number of failing cases per batch are checked again. The rest are counted as omitted.
 - Lint, type checking and coverage are not configured locally. The report reads SonarQube only from an exported file.

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { restartDecision, runShift } from "../../src/shift.mjs";
+import { exitCodeFor, restartDecision, runShift } from "../../src/shift.mjs";
 import { appendLine, readLines } from "../../src/state.mjs";
 
 const HOUR = 3_600_000;
@@ -22,6 +22,11 @@ test("restart, wait or give up", () => {
     [[NOW - HOUR, NOW - 6000, NOW - 3000, NOW], "wait", 30_000],
   ];
   for (const [history, action, waitMs] of table) assert.deepEqual(restartDecision(history, NOW), { action, waitMs }, JSON.stringify(history));
+});
+
+test("the result of a shift decides the exit code", () => {
+  const table = [["done", 0], ["stopped", 0], ["not-clean", 1], ["gave-up", 2]];
+  for (const [status, code] of table) assert.equal(exitCodeFor({ status }), code, status);
 });
 
 const WAITS = 'process.on("disconnect", () => process.exit(0));';
@@ -122,6 +127,85 @@ test("a complete run is refused before anything starts", async (t) => {
   appendLine(path.join(runDir, "state/receipts.jsonl"), { type: "stop", status: "COMPLETE", segment: 1 });
   await assert.rejects(runShift(options), /already complete/);
   assert.deepEqual(records(), []);
+});
+
+/** A child script that appends one record to a file of the run and ends. */
+const appends = (file, record, after = "") => `
+  import { appendFileSync, mkdirSync } from "node:fs";
+  mkdirSync(new URL("./repairs", import.meta.url), { recursive: true });
+  appendFileSync(new URL("./${file}", import.meta.url), ${JSON.stringify(`${JSON.stringify(record)}\n`)});
+  ${after}`;
+
+function completeRun(runDir, ...ledger) {
+  appendLine(path.join(runDir, "state/receipts.jsonl"), { type: "stop", status: "COMPLETE", segment: 1 });
+  mkdirSync(path.join(runDir, "repairs"));
+  for (const record of ledger) appendLine(path.join(runDir, "repairs/ledger.jsonl"), record);
+}
+
+test("a complete run with an open repair starts only the crew", async (t) => {
+  const { options, records, runDir } = setup(t, { night: "", crew: "" });
+  completeRun(runDir, { type: "repair.picked", repairId: "r001" });
+  // The night's records are too thin to be judged, so it is not shown to be clean.
+  assert.deepEqual(await runShift(options), { status: "not-clean" });
+  assert.deepEqual(records().filter((r) => r.type === "child.started").map((r) => r.child), ["crew"]);
+});
+
+test("a complete run whose repairs are all closed is refused", async (t) => {
+  const { options, records, runDir } = setup(t, { night: "", crew: "" });
+  completeRun(runDir, { type: "repair.picked", repairId: "r001" }, { type: "repair.closed", repairId: "r001" });
+  await assert.rejects(runShift(options), /already complete/);
+  assert.deepEqual(records(), []);
+});
+
+test("a night that ends NOT CLEAN is the shift's result and is not started again", async (t) => {
+  const night = appends("state/receipts.jsonl", { type: "stop", status: "COMPLETE", segment: 1 }, "process.exitCode = 1;");
+  const { options, records } = setup(t, { night });
+  assert.deepEqual(await runShift(options), { status: "not-clean" });
+  assert.equal(of(records(), "child.started", "night").length, 1);
+});
+
+test("a crew stopped by a signal from outside is started again", async (t) => {
+  const crew = `
+    import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+    mkdirSync(new URL("./repairs", import.meta.url), { recursive: true });
+    const ledger = new URL("./repairs/ledger.jsonl", import.meta.url);
+    const reason = existsSync(ledger) ? "time is up" : "stopped by signal";
+    appendFileSync(ledger, JSON.stringify({ type: "crew.stopped", reason }) + "\\n");`;
+  const { options, records } = setup(t, { crew });
+  await runShift(options);
+  assert.deepEqual(of(records(), "child.ended", "crew").map((r) => r.code), [0, 0]);
+});
+
+test("a crew that fails without writing is not ended by an earlier crew.stopped", async (t) => {
+  for (const reason of ["time is up", "stopped by signal"]) {
+    const { options, records, runDir } = setup(t, { crew: "process.exit(1);" });
+    mkdirSync(path.join(runDir, "repairs"));
+    appendLine(path.join(runDir, "repairs/ledger.jsonl"), { type: "crew.stopped", reason });
+    assert.deepEqual(await runShift(options), { status: "gave-up" }, reason);
+    assert.equal(of(records(), "child.started", "crew").length, 4, reason);
+  }
+});
+
+test("a night that fails without writing is not ended by an earlier stop", async (t) => {
+  const { options, records, runDir } = setup(t, { night: "process.exit(1);" });
+  appendLine(path.join(runDir, "state/receipts.jsonl"), { type: "stop", status: "PARTIAL", segment: 1, stoppedBySignal: false });
+  assert.deepEqual(await runShift(options), { status: "gave-up" });
+  assert.equal(of(records(), "child.started", "night").length, 4);
+});
+
+test("an earlier stop by signal does not restart a crew that exits with 0", async (t) => {
+  const { options, records, runDir } = setup(t, { crew: "" });
+  mkdirSync(path.join(runDir, "repairs"));
+  appendLine(path.join(runDir, "repairs/ledger.jsonl"), { type: "crew.stopped", reason: "stopped by signal" });
+  await runShift(options);
+  assert.equal(of(records(), "child.started", "crew").length, 1);
+});
+
+test("a crew that records its stop and exits with 1 is not started again", async (t) => {
+  const crew = appends("repairs/ledger.jsonl", { type: "crew.stopped", reason: "time is up" }, "process.exitCode = 1;");
+  const { options, records } = setup(t, { crew });
+  await runShift(options);
+  assert.deepEqual(of(records(), "child.ended", "crew").map((r) => r.code), [1]);
 });
 
 test("a resumed shift does not start beside a child of the old one", async (t) => {

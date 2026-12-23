@@ -1,4 +1,5 @@
 // Acknowledged (fsync'd) local writes, the journal, the writer lock and the source tree identity.
+import { randomInt } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, truncateSync, writeSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -87,42 +88,69 @@ export function isAlive(pid) {
 
 const LOCK_HELD = "HOLD: another writer holds this run (or the lock is unreadable)";
 
-/** Temporary lock files of killed writers; a living writer may still be about to link its own. */
-function removeDeadTemporaries(directory) {
+/** Removes the temporary files of dead processes; says whether another living one has its own. */
+function anotherIsTaking(directory) {
+  let found = false;
   for (const name of readdirSync(directory)) {
-    const pid = Number(/^writer\.lock\.(\d+)\.new$/.exec(name)?.[1]);
-    if (pid > 0 && !isAlive(pid)) rmSync(path.join(directory, name), { force: true });
+    const pid = Number(/^writer\.lock\.(\d+)\.new$/.exec(name)?.[1] ?? 0);
+    if (pid === 0 || pid === process.pid) continue;
+    if (isAlive(pid)) found = true;
+    else rmSync(path.join(directory, name), { force: true });
+  }
+  return found;
+}
+
+function readLock(file) {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
   }
 }
 
-function removeStaleLock(file) {
-  const holder = Number(readFileSync(file, "utf8"));
-  if (!Number.isInteger(holder) || holder <= 0 || isAlive(holder)) throw new Error(LOCK_HELD);
-  renameSync(file, `${file}.stale-${process.pid}`); // only one contender can rename it
-  rmSync(`${file}.stale-${process.pid}`);
-}
-
-/** The lock appears with its PID already in it: a link is atomic and fails if the lock exists. */
-function createLock(file) {
-  const temporary = `${file}.${process.pid}.new`;
-  rmSync(temporary, { force: true }); // a reused PID must not write into a file that is still linked
-  writeSynced(temporary, String(process.pid), "wx");
+/** Only for the one process that is taking the lock. */
+function takeLock(file, temporary) {
+  const contents = readLock(file);
+  if (contents !== null) {
+    const holder = Number(contents);
+    if (!Number.isInteger(holder) || holder <= 0 || isAlive(holder)) throw new Error(LOCK_HELD);
+    rmSync(file, { force: true });
+  }
   try {
     linkSync(temporary, file);
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
     throw new Error(LOCK_HELD, { cause: error });
-  } finally {
-    rmSync(temporary, { force: true });
   }
 }
 
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// writer.lock.<pid>.new says that <pid> is taking the lock. Each process shows its file before it
+// looks for others, so at most one goes on; the rest withdraw theirs and retry after a random wait.
+// Only that one removes a dead holder's lock, then links its file (atomic, never overwrites).
 export function acquireLock(directory) {
   const file = path.join(directory, "writer.lock");
-  removeDeadTemporaries(directory);
-  if (existsSync(file)) removeStaleLock(file);
-  createLock(file);
-  return () => rmSync(file, { force: true });
+  const temporary = `${file}.${process.pid}.new`;
+  const deadline = Date.now() + 1000;
+  for (;;) {
+    rmSync(temporary, { force: true }); // a reused PID must not write into a file that is still linked
+    try {
+      writeSynced(temporary, String(process.pid), "wx");
+      if (!anotherIsTaking(directory)) {
+        takeLock(file, temporary);
+        break;
+      }
+    } finally {
+      rmSync(temporary, { force: true });
+    }
+    if (Date.now() >= deadline) throw new Error(LOCK_HELD);
+    pause(randomInt(5, 50));
+  }
+  return () => {
+    if (readLock(file) === String(process.pid)) rmSync(file, { force: true });
+  };
 }
 
 const TREE = ["package.json", "package-lock.json", "src", "test"];
