@@ -13,10 +13,10 @@ import { fetchIssues, parseAnnotations, pickSafe } from "./issues.mjs";
 import { appendRecord, chainProblems, headOf, readLedger } from "./ledger.mjs";
 import { redact, runCommand } from "./process.mjs";
 import { apply, nextAction, replay } from "./repair-model.mjs";
+import { isRunId } from "./run-files.mjs";
 import { acquireLock, root } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
-const RUN_ID = /^[A-Za-z0-9][\w-]{0,63}$/;
 const ABSOLUTE_PATH = /(^|[\s'"(=:])\/[^\s'"()]+/g;
 const HANDOFF = /HANDOFF:([\w-]+):([0-9a-f]{64})/g;
 const POLICY_ID = "nightwatch:crew-policy";
@@ -32,7 +32,7 @@ const OWNERS = { pick: "picker", fix: "fixer", check: "fixer", push: "gatekeeper
 class Stopped extends Error {}
 
 export function crewDirectory(runId, runsRoot = path.join(root, "runs")) {
-  if (typeof runId !== "string" || !RUN_ID.test(runId)) throw new Error("HOLD: untrusted run ID");
+  if (typeof runId !== "string" || !isRunId(runId)) throw new Error("HOLD: untrusted run ID");
   return path.join(runsRoot, runId, "repairs");
 }
 
@@ -46,6 +46,12 @@ const eventsOf = (records, repairId) => records.filter((r) => r.repairId === rep
 const repairIds = (records) => records.filter((r) => r.type === "repair.picked").map((r) => r.repairId);
 const lastOf = (records, repairId, type, match = () => true) => records.findLast((r) => r.repairId === repairId && r.type === type && match(r));
 const stateOf = (ctx, repairId) => replay(eventsOf(readLedger(ctx.ledger), repairId));
+
+/** A recorded push keeps its name. A new one carries the ledger's first hash, so runs do not share branches. */
+function branchOf(ctx, repairId) {
+  const records = readLedger(ctx.ledger);
+  return lastOf(records, repairId, "branch.pushed")?.branch ?? `nightwatch/${repairId}-${headOf(records.slice(0, 1)).slice(0, 6)}`;
+}
 
 function summaries(records) {
   return repairIds(records).map((repairId) => {
@@ -196,7 +202,7 @@ async function runTirion(ctx, flight, { issue, round, start }) {
   const { repairId } = flight;
   const directory = directoryOf(ctx, repairId);
   const workspace = workspaceAt(ctx, directory);
-  await workspace.prepare({ branch: `nightwatch/${repairId}`, start });
+  await workspace.prepare({ branch: branchOf(ctx, repairId), start });
   flight.findings ??= await findingsOf(ctx, repairId);
   const prompt = ctx.buildPrompt({ issue, findings: flight.findings, round, editable: ctx.config.editable });
   const sessionFile = path.join(ctx.dir, "sessions", `${path.basename(directory)}.json`);
@@ -275,7 +281,7 @@ async function checkStep(ctx, flight, state) {
 async function pushStep(ctx, flight, state) {
   const { repairId } = flight;
   const { commit } = state;
-  const branch = `nightwatch/${repairId}`;
+  const branch = branchOf(ctx, repairId);
   const result = await workspaceFor(ctx, repairId).push({ branch, commit, repairId });
   ensureNotAborted(ctx);
   if (result?.pushed !== true && result?.already !== true) throw new Error("the branch was not pushed");
@@ -308,7 +314,7 @@ function pullText(ctx, repairId, commit) {
 }
 
 async function openOrAdopt(ctx, repairId, commit) {
-  const branch = `nightwatch/${repairId}`;
+  const branch = branchOf(ctx, repairId);
   const found = await ctx.github.findPull(branch);
   if (found) return found;
   const { repository } = ctx.config;

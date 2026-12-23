@@ -3,10 +3,11 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { ledgerFile, runCrew } from "../../src/crew.mjs";
+import { crewDirectory, ledgerFile, runCrew } from "../../src/crew.mjs";
 import { traceRepair } from "../../src/graph.mjs";
 import { appendRecord, chainProblems, readLedger } from "../../src/ledger.mjs";
 import { invariantProblems, replay } from "../../src/repair-model.mjs";
+import { runDirectory } from "../../src/run-files.mjs";
 import { sha256 } from "../../src/summarize.mjs";
 
 const RUN = "test-run";
@@ -260,6 +261,38 @@ test("with nothing safe the scan is recorded once", async (t) => {
   assert.equal(ofType(world, "crew.stopped").length, 1);
 });
 
+const branches = (world) => ofType(world, "branch.pushed").map((r) => r.branch);
+
+test("two runs that pick the same issue use different branches", async (t) => {
+  const worlds = [makeWorld(t), makeWorld(t)];
+  worlds[1].clock += 1000;
+  for (const world of worlds) await run(world);
+  const [first, second] = worlds.map((world) => branches(world)[0]);
+  assert.match(first, /^nightwatch\/r001-[0-9a-f]{8}-[0-9a-f]{6}$/);
+  assert.notEqual(first, second);
+});
+
+test("a resumed run keeps the branch that its ledger records", async (t) => {
+  const world = makeWorld(t, { verdicts: ["failed", "passed"] });
+  const deps = depsFor(world);
+  const { append } = deps;
+  let old;
+  // An earlier version pushed this branch, and the crew died right after recording it.
+  deps.append = (file, entry, at) => {
+    if (entry.type !== "branch.pushed" || old) return append(file, entry, at);
+    old = `nightwatch/${entry.repairId}`;
+    world.remote.set(old, entry.commit);
+    world.remote.delete(entry.branch);
+    append(file, { ...entry, branch: old }, at);
+    throw new CrashError("after the push");
+  };
+  await assert.rejects(run(world, { deps }), CrashError);
+  const { repairs } = await run(world);
+  assert.equal(repairs[0].outcome, "ready", repairs[0].reason);
+  assert.deepEqual(branches(world), [old, old]);
+  assert.deepEqual([...world.pulls.keys()], [old]);
+});
+
 const withLimits = (limits) => ({ ...CONFIG, limits: { ...CONFIG.limits, ...limits } });
 
 /** Dependencies whose every wait is noted, with the number of picks made before it. */
@@ -366,6 +399,17 @@ test("an abort leaves the attempt open and a restart repeats it", async (t) => {
   const second = await run(world);
   assert.equal(second.repairs[0].outcome, "ready", second.repairs[0].reason);
   assertSound(world, "ready");
+});
+
+test("the folder of published logs is not a run ID, in any letter case", () => {
+  for (const runId of ["published", "Published", "PUBLISHED"]) {
+    assert.throws(() => runDirectory(runId), /reserved for published logs/, runId);
+    assert.throws(() => crewDirectory(runId), /HOLD: untrusted run ID/, runId);
+    assert.throws(() => ledgerFile(runId), /HOLD: untrusted run ID/, runId);
+  }
+  for (const runId of ["published-1", "night-published"]) {
+    for (const accept of [runDirectory, crewDirectory, ledgerFile]) assert.doesNotThrow(() => accept(runId), runId);
+  }
 });
 
 const workFolders = (world) => readdirSync(path.join(world.runsRoot, RUN, "repairs/work"));

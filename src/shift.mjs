@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { storyPrinter, writeNightLog } from "./nightlog.mjs";
 import { redact } from "./process.mjs";
-import { writeReport } from "./report.mjs";
+import { assessRun, writeReport } from "./report.mjs";
 import { createRun, loadIdentity, observedMs, receiptsFile, runDirectory } from "./runner.mjs";
 import { acquireLock, appendLine, isAlive, readLines, root } from "./state.mjs";
 
@@ -49,15 +49,41 @@ const isComplete = (runDir) => readLines(receiptsFile(runDir)).some((r) => r.typ
 /** Exit code 1 is also what a crash gives, so it counts as an end only when the child recorded one. */
 function endedNormally(runDir, name, { code, signal }) {
   if (name === "night" && isComplete(runDir)) return true;
-  if (signal !== null) return false;
-  if (code === 0) return true;
-  if (code !== 1) return false;
-  if (name === "night") {
-    const last = readLines(receiptsFile(runDir)).at(-1);
-    // A night that stopped on a signal nobody here sent is started again.
-    return last?.type === "stop" && !last.stoppedBySignal;
+  if (signal !== null || (code !== 0 && code !== 1)) return false;
+  if (name === "crew") {
+    const last = readLines(ledgerOf(runDir)).at(-1);
+    const recorded = last?.type === "crew.stopped";
+    // A crew that stopped on a signal nobody here sent is started again.
+    if (recorded && last.reason === "stopped by signal") return false;
+    return code === 0 || recorded;
   }
-  return readLines(ledgerOf(runDir)).at(-1)?.type === "crew.stopped";
+  if (code === 0) return true;
+  const last = readLines(receiptsFile(runDir)).at(-1);
+  // A night that stopped on a signal nobody here sent is started again.
+  return last?.type === "stop" && !last.stoppedBySignal;
+}
+
+function hasOpenRepair(runDir) {
+  const records = readLines(ledgerOf(runDir));
+  const closed = new Set(records.filter((r) => r.type === "repair.closed").map((r) => r.repairId));
+  return records.some((r) => r.type === "repair.picked" && !closed.has(r.repairId));
+}
+
+/** A complete night is never started again; only a crew with an open repair is. */
+function childrenToRun(runDir, commands) {
+  if (!isComplete(runDir)) return Object.keys(commands);
+  if (commands.crew && hasOpenRepair(runDir)) return ["crew"];
+  throw new Error("this run is already complete; start a new one without --resume");
+}
+
+/** The night's exit code says it; a night that was not seen to end is judged from its records. */
+function nightWasClean(runDir, end) {
+  if (end?.code === 0 || end?.code === 1) return end.code === 0;
+  try {
+    return assessRun(runDir).quality === "CLEAN";
+  } catch {
+    return false; // what cannot be read is not shown to be clean
+  }
 }
 
 /** Closes the channel first and only then uses signals. */
@@ -120,11 +146,13 @@ function giveUp(shift, name, { segment, code, signal }) {
   shift.controller.abort();
 }
 
+/** Resolves with the end of a child that finished by itself. */
 async function superviseChild(shift, name) {
   const history = [];
   while (!shift.signal.aborted) {
     const end = await runOnce(shift, name);
-    if (shift.signal.aborted || endedNormally(shift.runDir, name, end)) return;
+    if (shift.signal.aborted) return;
+    if (endedNormally(shift.runDir, name, end)) return end;
     history.push(shift.clock.now());
     shift.print(`the ${name} process ended unexpectedly`);
     const again = await waitToRestart(shift, history);
@@ -191,10 +219,12 @@ export async function runShift({ runDir, commands, clock = realClock, signal, pr
   mkdirSync(path.join(runDir, "state"), { recursive: true });
   const release = acquireLock(lockDirectory);
   try {
-    if (isComplete(runDir)) throw new Error("this run is already complete; start a new one without --resume");
     const limits = { ...GRACES, ...graces };
     const past = readLines(shiftFile(runDir), { repair: true });
     await waitForOldChildren(past, limits.oldChildMs);
+    // Decided only now: an old night may have completed while it was waited for.
+    const names = childrenToRun(runDir, commands);
+    let night;
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener("abort", abort, { once: true });
@@ -203,7 +233,8 @@ export async function runShift({ runDir, commands, clock = realClock, signal, pr
     const tell = quietly(print, storyPrinter(runDir, { write: print, colour }));
     const timer = setInterval(tell, pollMs);
     try {
-      await Promise.all(Object.keys(commands).map((name) => superviseChild(shift, name)));
+      const ends = await Promise.all(names.map((name) => superviseChild(shift, name)));
+      night = ends[names.indexOf("night")];
     } finally {
       clearInterval(timer);
       // Stops a surviving child when the other supervisor failed.
@@ -214,7 +245,8 @@ export async function runShift({ runDir, commands, clock = realClock, signal, pr
     refreshReport(runDir, print);
     quietly(print, () => printPaths(runDir, print))();
     if (shift.gaveUp) return { status: "gave-up" };
-    return { status: signal?.aborted ? "stopped" : "done" };
+    if (signal?.aborted) return { status: "stopped" };
+    return { status: nightWasClean(runDir, night) ? "done" : "not-clean" };
   } finally {
     release();
   }
@@ -245,6 +277,13 @@ function shiftCommands(runId, repairs) {
   return { night, crew: () => [script("crew.mjs"), "run", runId, "--minutes", crewMinutes(runDirectory(runId))] };
 }
 
+/** Done and stopped leave the exit code at 0. */
+export function exitCodeFor({ status }) {
+  if (status === "not-clean") return 1;
+  if (status === "gave-up") return 2;
+  return 0;
+}
+
 async function main() {
   const names = ["run-id", "resume", "minutes", "interval-seconds"];
   const options = { ...Object.fromEntries(names.map((n) => [n, { type: "string" }])), "no-repairs": { type: "boolean" } };
@@ -254,13 +293,13 @@ async function main() {
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.on("SIGINT", stop).on("SIGTERM", stop).on("SIGHUP", stop);
-  const { status } = await runShift({
+  const result = await runShift({
     runDir: runDirectory(runId),
     commands: shiftCommands(runId, !values["no-repairs"]),
     signal: controller.signal,
     colour: process.stdout.isTTY === true,
   });
-  if (status === "gave-up") process.exitCode = 2;
+  process.exitCode = exitCodeFor(result);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

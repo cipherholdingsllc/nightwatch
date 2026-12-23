@@ -145,6 +145,16 @@ test("push refuses other work on the remote branch and a foreign branch name", a
   await assert.rejects(workspace.push({ branch: "main", commit, repairId: "one" }), /push not allowed/);
 });
 
+test("push refuses a clone whose origin is not the configured remote", async () => {
+  const fixture = setup();
+  const commit = await committed(fixture);
+  const { base, source, directory, config } = fixture;
+  const elsewhere = path.join(base, "elsewhere.git");
+  const workspace = createWorkspace({ directory, source, remoteUrl: elsewhere, config });
+  await assert.rejects(workspace.push({ branch: BRANCH, commit, repairId: "one" }), /origin of the clone/);
+  assert.throws(() => remoteBranch(fixture));
+});
+
 test("prepare refuses an unknown start and differing lock files", async () => {
   const { workspace, source, start } = setup();
   await assert.rejects(workspace.prepare({ branch: BRANCH, start: "1".repeat(40) }), /cat-file/);
