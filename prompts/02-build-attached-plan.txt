@@ -1,0 +1,35 @@
+**Objective:** NightWatch, a Node CLI for Night Shift overnight CI triage: `nightwatch run|resume|summary`.
+
+**Agents (omega-core 1.9.0):** **Scout** schedules and runs tests. **Triage** groups failures and writes the report. They communicate through durable events.
+
+**First slice:** one test file → two runs with recorded seed, timing and concurrency → journal → grouped summary. Kill it mid-run, resume, and prove completed runs don't repeat. Then enable the six-hour schedule.
+
+**Target (assumed):** this project's tests plus a labeled race-condition fixture. Fixture failures prove detection, not real product defects.
+
+**Recovery invariants**
+- Run ID hashes campaign, slot, exact tree, seed, timing and concurrency.
+- Record intent before launch; atomically publish results before marking completion.
+- Resume adopts valid results. Intent without a result becomes `interrupted`; confirm no child survives, then retry as a new attempt.
+- One lock owner; discard only a torn final journal record.
+- A changed tree starts a new campaign. Missed slots stay `missed`.
+
+**Evidence:** signature = test ID, error type, normalized message and project frames; retain raw logs. Call it intermittent only when one tree both passes the test and fails with that signature. Show counts by condition.
+
+**SonarQube:** without authorization, report `PENDING: analyzer access; findings unknown`, never zero. With it, verify the analyzed revision matches, else mark `STALE`.
+
+**Changes:** bounded Tirion workers make every code edit (file allowlist, time limit). Journal each delegation. Original tests stay unmodified and must pass on the exact resulting tree. No merge.
+
+**Verify first:** omega-core agents, messaging, persistence, cancellation and model needs; Tirion delegation from a CLI; Node seed/shuffle support; SonarQube version, issues API and revision lookup. Remote model calls would conflict with keeping data inside the project.
+
+**Acceptance:** tests cover kill points, signature grouping and pending Sonar; a real six-hour campaign completes.
+
+**Morning screen**
+```text
+NightWatch | tree <sha> | COMPLETE/PARTIAL
+Runs: pass / fail / interrupted / missed
+Top signatures: failures/runs, intermittent?, conditions, log
+Changes: worker, tests, unmerged
+Sonar: PENDING/STALE/findings
+Next action: <one item>
+```
+Carry out in: Build, because these parts depend on each other.
