@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
-import { insideFolder } from "../../src/paths.mjs";
+import { insideFolder, requireParentInside } from "../../src/paths.mjs";
 import { root } from "../../src/state.mjs";
 
 // The real path, because the temporary directory may itself lie behind a link.
@@ -58,7 +58,30 @@ describe("insideFolder", () => {
   });
 });
 
+describe("requireParentInside", () => {
+  it("accepts a missing name in the folder or below it", () => {
+    for (const name of ["absent.tap", "sub/absent.tap", "linked/../absent.tap", path.join(folder, "absent.tap")]) assert.doesNotThrow(() => requireParentInside(folder, name), name);
+  });
+
+  it("refuses a parent outside, also through a link", () => {
+    for (const name of ["../absent.tap", "../bc/absent.tap", "away/absent.tap", "away/../absent.tap", path.join(neighbour, "absent.tap")]) assert.throws(() => requireParentInside(folder, name), REFUSED, name);
+  });
+
+  it("refuses a missing parent, which '..' does not collapse away", () => {
+    for (const name of ["nowhere/absent.tap", "nowhere/../absent.tap"]) assert.throws(() => requireParentInside(folder, name), /ENOENT/, name);
+  });
+});
+
 describe("command line file names", () => {
+  it("exits with 2 for a missing export outside or with an unverifiable parent", () => {
+    for (const [name, message] of [["../bc/absent.json", REFUSED], ["away/absent.json", REFUSED], ["nowhere/absent.json", /ENOENT/]]) {
+      const result = cli("report", "--sonar", name);
+      assert.equal(result.status, 2, name);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, message);
+    }
+  });
+
   it("summarizes a file inside the folder", () => {
     const result = cli("summarize", "plain.tap");
     assert.equal(result.status, 0, result.stderr);

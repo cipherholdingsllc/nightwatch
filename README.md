@@ -148,7 +148,7 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 - `CLEAN` covers sampled inputs and local files only. It does not prove the absence of defects, and it says nothing about external quality gates.
 - Tirion runs with its own workspace guard and tool list and without an operating system sandbox, because it needs the login keychain.
 - The hash chains of the journal, the receipts and the repair ledger notice edits, removals, swaps and a journal cut after a receipt. They do not notice a cut of the last receipts, or somebody who rewrites everything. Digests and chains are not signatures.
-- The exam covers the summarizer, not the whole program.
+- The exam covers the summarizer, not the whole program, and only the saved jobs. It missed one change: the repair crew's fix in pull request 7 gave another result for function names that consist only of white space. The automatic review found it after the merge. Pull request 17 made the result exactly as before and added tests for it.
 - Only small issues are tried.
 - The crew does not combine two of its own fixes. Its next fix can start before the last one is merged. If both change the same lines, the second pull request conflicts; it stays open for a person. This happened once, with pull requests 7 and 8.
 - The project's tests run the changed code with the rights of the person who started NightWatch. The patch guard checks the text of a change, not what it does when it runs; a separate user or machine is the way to isolate it.
@@ -157,7 +157,8 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 - Lint, type checking and coverage are not configured locally. The report reads SonarQube only from an exported file.
 - The leash cannot stop a program that moves itself out of its process group, or one whose leash was itself killed with `kill -9`.
 - Checks that run again after a crash use the same folder. They could overlap for a moment with checks left over from before.
+- The check that a file lies in the folder and the opening of the file are two steps. Somebody who can change the folder in between can still swap the file.
 
 ## Made with
 
-Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently. Claude Code also merged green pull requests as described above. The Devin GitHub app reviews pull requests in this repository automatically. It wrote none of the code. Its reviews of pull requests 1 and 9 listed 12 possible issues; Claude Code checked each one, Tirion fixed 11 in pull requests 6 and 9, and one is described under "Limits".
+Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently. Claude Code also merged green pull requests as described above. The Devin GitHub app reviews pull requests in this repository automatically. It wrote none of the code. Its reviews of pull requests 1 to 16 listed 23 possible issues. Claude Code checked each one. Tirion fixed 21 of them, five only after the merge, in pull request 17. The other two are described under "Limits".

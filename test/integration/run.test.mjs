@@ -1,7 +1,7 @@
 // Real processes: the smoke path, the SIGKILL recovery demonstration and Ctrl-C style stops.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { it } from "node:test";
 import { SUITE_CHILD_LIMIT_MS } from "../../src/limits.mjs";
@@ -44,6 +44,36 @@ it("stops during a Scout task without holding the job, and finishes it on resume
   assert.equal(resumed.status, 1, resumed.stdout + resumed.stderr); // a bounded run is never COMPLETE
   assert.ok(!readLines(file).some((e) => e.type === "job.held"), "no job was held");
   assert.deepEqual(verifyRun(runDirectory(runId)).map((j) => [j.proof, j.scoutRetries]), [["PROVEN", 0], ["PROVEN", 1]]);
+});
+
+it("reports a missing export inside the folder as PENDING", () => {
+  const runId = createRun(`absent-${Date.now()}`);
+  const result = node("src/cli.mjs", "report", "--run", runId, "--sonar", "no-such-export.json");
+  assert.match(result.stdout, /SonarQube: PENDING/, result.stderr);
+});
+
+it("ends a report quietly, with its status, when the reader closes the pipe", async () => {
+  const args = ["src/cli.mjs", "report", "--run", createRun(`epipe-${Date.now()}`)];
+  const read = node(...args);
+  const child = spawn(process.execPath, args, { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+  child.stdout.destroy();
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => (stderr += chunk));
+  const status = await new Promise((resolve) => child.on("close", resolve));
+  assert.equal(stderr, read.stderr);
+  assert.equal(status, read.status);
+});
+
+it("still fails a report on any other write error", () => {
+  const runId = createRun(`ebadf-${Date.now()}`);
+  const readOnly = openSync(path.join(root, "package.json"), "r"); // writing to it fails with EBADF
+  try {
+    const result = spawnSync(process.execPath, ["src/cli.mjs", "report", "--run", runId], { cwd: root, env, encoding: "utf8", stdio: ["ignore", readOnly, "pipe"], timeout: NODE_LIMIT_MS });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /EBADF/);
+  } finally {
+    closeSync(readOnly);
+  }
 });
 
 it("records PARTIAL when stopped and refuses to reuse a run ID", async () => {

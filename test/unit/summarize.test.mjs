@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { MAX_INPUT_BYTES, normalizeMessage, projectFrames, signatureOf, summarize } from "../../src/summarize.mjs";
+import { MAX_INPUT_BYTES, normalizeMessage, parseFrame, projectFrames, signatureOf, summarize } from "../../src/summarize.mjs";
 
 const NODE_TAP = `TAP version 13
 # Subtest: math
@@ -152,6 +152,90 @@ describe("grouping", () => {
   it("drops dependency and runtime frames", () => {
     assert.deepEqual(projectFrames("at a (/r/node_modules/p/i.js:1:1)\nat b (node:fs:1:1)\nat c (/r/src/c.js:2:2)"), ["c src/c.js"]);
     assert.equal(normalizeMessage("handle 0xAF at /var/tmp/q/out.bin"), "handle <hex> at <path>/out.bin");
+  });
+});
+
+describe("parseFrame", () => {
+  const frame = (name, location = "a:1:2") => ({ name, location });
+
+  it("reads unusual frame lines", () => {
+    const cases = [
+      ["  (src/a.js:1:2)", frame(" ", "src/a.js")],
+      ["at   (src/a.js:10:20)", frame(" ", "src/a.js")],
+      ["\t (src/a.js:10:20)", frame("\t", "src/a.js")],
+      [" (a:1:2)", null],
+      ["\t\r(a:1:2)", frame("\t")],
+      [" \r (a:1:2)", frame(" ")],
+      ["\r\u2028 (a:1:2)", null],
+      ["\u00a0 (a:1:2)", frame("\u00a0")],
+      ["at (a:1:2)", frame("at")],
+      ["at  (a:1:2)", frame("at")],
+      ["at \r (a:1:2)", frame("at")],
+      ["at  \r (a:1:2)", frame(" ")],
+      ["at at (a:1:2)", frame("at")],
+      ["a:1:2", frame(undefined)],
+      ["\tat\t\ta:1:2  ", frame(undefined)],
+      ["at (anonymous) (a:1:2)", frame("(anonymous)")],
+      ["at f [as (x)] (a:1:2)", frame("f [as (x)]")],
+      ["at f (a:1:2", frame("f")],
+      ["at f (a:1:2)  \r", frame("f")],
+      ["at a\rb (a:1:2)", null],
+      ["at f\r (a:1:2)", frame("f")],
+      ["at\u00a0f\u2028(a:1:2)", frame("f")],
+      ["atf (a:1:2)", frame("atf")],
+      ["at f(a:1:2)", null],
+      ["at f (a:1:2) x", null],
+      ["at f (a:1:2) )", null],
+    ];
+    for (const [line, expected] of cases) assert.deepEqual(parseFrame(line), expected, JSON.stringify(line));
+  });
+
+  it("keeps a white-space name and the name \"at\" in separate groups", () => {
+    const failure = (stack) => `<testcase name="t"><failure type="E" message="m">${stack}</failure></testcase>`;
+    const summary = summarize(
+      `<testsuite>${failure("at   (file:///w/src/h.js:1:21)")}${failure("at at (file:///w/src/h.js:1:65)")}</testsuite>`,
+    );
+    assert.equal(summary.groups.length, 2);
+    assert.deepEqual(summary.groups.map((g) => g.frames[0]).sort(), ["  src/h.js", "at src/h.js"]);
+  });
+
+  it("matches the pattern it replaced on random short lines", () => {
+    // The replaced pattern backtracks badly on long lines; it is here only as the reference.
+    const reference = /^\s*(?:at\s+)?(?:(.+?)\s+\()?((?:file:\/\/)?[^\s()]+?):\d+:\d+\)?\s*$/;
+    const spaces = [" ", " ", " ", "\t", "\r", "\u2028", "\u2029", "\u00a0"];
+    const words = ["at", "at", "(", "(", ")", "x", ":", "1", "a.js:1:2", "file:///w/b.js:3:4", "file://", ":5:6"];
+    let state = 20261223;
+    const random = (n) => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return Math.floor((state / 2 ** 32) * n);
+    };
+    const pick = (list) => list[random(list.length)];
+    const seen = { none: 0, unnamed: 0, blank: 0, at: 0, named: 0 };
+    for (let i = 0; i < 100_000; i += 1) {
+      let line = "";
+      for (let n = random(10); n > 0; n -= 1) line += random(2) ? pick(spaces) : pick(words);
+      // Without an ending like this, few lines would be frames at all.
+      if (random(2)) line += pick(["(a:1:2)", "(a:1:2", "a:1:2", "(a:1:2) "]);
+      const match = reference.exec(line);
+      const expected = match ? { name: match[1], location: match[2] } : null;
+      assert.deepEqual(parseFrame(line), expected, JSON.stringify(line));
+      if (!expected) seen.none += 1;
+      else if (expected.name === undefined) seen.unnamed += 1;
+      else if (expected.name.trim() === "") seen.blank += 1;
+      else if (expected.name === "at") seen.at += 1;
+      else seen.named += 1;
+    }
+    for (const [kind, count] of Object.entries(seen)) assert.ok(count > 100, `${kind}: ${count}`);
+  });
+
+  it("reads lines with 50,000 spaces quickly", () => {
+    const gap = " ".repeat(50_000);
+    const lines = [gap, `${gap}x`, `${gap}(a:1:2)`, `at${gap}(a:1:2)`, `at f${gap}(a:1:2)`, `at f (a:1:2)${gap}x`, `x${gap}a:1:2`];
+    for (const line of lines) {
+      const started = performance.now();
+      parseFrame(line);
+      assert.ok(performance.now() - started < 1000);
+    }
   });
 });
 

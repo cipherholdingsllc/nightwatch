@@ -317,8 +317,18 @@ function pullText(ctx, repairId, commit) {
 
 async function openOrAdopt(ctx, repairId, commit) {
   const branch = branchOf(ctx, repairId);
-  const found = await ctx.github.findPull(branch);
-  if (found) return found;
+  // Each turn looks for this repair's own pull request first: adopting one is always allowed, and
+  // after a wait it may exist, so that no second one is opened.
+  for (;;) {
+    ensureRunning(ctx);
+    const found = await ctx.github.findPull(branch);
+    if (found) return found;
+    const blocked = await pullBlock(ctx);
+    ensureRunning(ctx);
+    if (!blocked) break;
+    await noteIdle(ctx, "crew.waiting", { reason: blocked.reason });
+    await idle(ctx, blocked.ms);
+  }
   const { repository } = ctx.config;
   const action = { kind: "open-pull-request", repository, branch, commit, undo: "close the pull request", evidence: [`ledger head ${headOf(readLedger(ctx.ledger))}`] };
   const { verdict, reasons } = decide(action, ctx.config);
@@ -630,6 +640,8 @@ async function nextRepair(ctx) {
   const blocked = await pullBlock(ctx);
   ensureNotAborted(ctx);
   if (blocked) return waitAfter(ctx, "crew.waiting", { reason: blocked.reason }, blocked.ms);
+  // The count can be slow: the deadline may have passed meanwhile.
+  ensureRunning(ctx);
   const found = await lookForIssue(ctx);
   ensureNotAborted(ctx);
   if (found.chosen) return candidateOf(ctx, found);

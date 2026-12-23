@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, sta
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { dispatchTask, runChild } from "./agents.mjs";
-import { insideFolder } from "./paths.mjs";
+import { insideFolder, requireParentInside } from "./paths.mjs";
 import { redact } from "./process.mjs";
 import { assessRun, buildReport, writeReport } from "./report.mjs";
 import { createRun, DEFAULTS, executeRun, listRuns, runDirectory } from "./runner.mjs";
@@ -37,6 +37,7 @@ function sonarExport(name) {
     return insideFolder(process.cwd(), name);
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
+    requireParentInside(process.cwd(), name);
     return null;
   }
 }
@@ -71,6 +72,10 @@ async function main() {
     writeReport(runDirectory(runId), options, text);
     // The command's output, not a log message, so redact's usual length limit is lifted. The process
     // ends by itself, so a pipe gets all of it.
+    // A reader that stops early, as `head` does, is no failure; the exit status stays the report's.
+    process.stdout.on("error", (error) => {
+      if (error.code !== "EPIPE") throw error;
+    });
     process.stdout.write(`${redact(text, { limit: Infinity })}\n`);
     if (assessRun(runDirectory(runId)).quality !== "CLEAN") process.exitCode = 1;
   } else if (command === "repro" && positionals[0]) {
