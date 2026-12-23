@@ -55,11 +55,20 @@ async function runControl(task) {
   return { status: "ok", measured: { controls: 1 }, inputsSha256: sha256(task.mode), failures: failed ? [{ unit: task, control: true, failures: [failure] }] : [] };
 }
 
+// The task arrives on standard input, so only plain digits may reach the child's arguments.
+function wholeNumber(value, name) {
+  const text = String(value);
+  if (!/^\d{1,10}$/.test(text)) throw new Error(`task ${name} must be a whole number`);
+  return text;
+}
+
 async function runSuite(task) {
+  const seed = wholeNumber(task.seed, "seed");
+  const concurrency = wholeNumber(task.concurrency, "concurrency");
   const files = (await readdir(path.join(root, "test/unit"))).filter((f) => f.endsWith(".test.mjs")).sort().map((f) => `test/unit/${f}`);
   const env = { ...process.env, TZ: task.tz };
   delete env.NODE_TEST_CONTEXT;
-  const args = ["--test", "--test-reporter=tap", "--test-randomize", `--test-random-seed=${task.seed}`, `--test-concurrency=${task.concurrency}`, ...files];
+  const args = ["--test", "--test-reporter=tap", "--test-randomize", `--test-random-seed=${seed}`, `--test-concurrency=${concurrency}`, ...files];
   const onSpawn = (pid) => {
     grandchildPid = pid; // so that a closed parent pipe can stop the tests
   };

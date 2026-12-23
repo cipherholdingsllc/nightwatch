@@ -92,6 +92,47 @@ describe("fetching", () => {
     }
   });
 
+  // Answers the search with an empty list, and the visibility question with `show`.
+  const empty = (show) => async (url) => (new URL(url).pathname === "/api/issues/search" ? { total: 0, issues: [] } : show(url));
+  const hidden = [down, async () => ({}), async () => ({ component: { key: "other" } })];
+
+  it("believes an empty answer for a visible project", async () => {
+    const seen = [];
+    const show = async (url) => {
+      seen.push(url);
+      return { component: { key: "p" } };
+    };
+    const result = await fetchIssues({ project: "p", commit: "c", fetchJson: empty(show), github: {} });
+    assert.equal(result.source, "sonarqube-api");
+    assert.deepEqual(result.issues, []);
+    assert.deepEqual(seen, ["https://sonarcloud.io/api/components/show?component=p"]);
+  });
+
+  it("does not believe an empty answer for a project it cannot see", async () => {
+    for (const show of hidden) {
+      const result = await fetchIssues({ project: "p", commit: "c", fetchJson: empty(show), github: { gate: down } });
+      assert.equal(result.source, "none");
+      assert.match(result.note, /sonarqube-api: .*not visible/);
+    }
+  });
+
+  it("makes one request when the list has issues", async () => {
+    let requests = 0;
+    const fetchJson = async () => {
+      requests += 1;
+      return { issues: [raw("k")] };
+    };
+    await fetchIssues({ project: "p", commit: "c", fetchJson, github: {} });
+    assert.equal(requests, 1);
+  });
+
+  it("says that the check covers new code only", async () => {
+    const github = { gate: async () => ({ status: "passed", annotations: [] }) };
+    const result = await fetchIssues({ project: "p", commit: "c", fetchJson: down, github });
+    assert.equal(result.source, "github-check");
+    assert.match(result.note, /the check covers new code only$/);
+  });
+
   it("only talks to sonarcloud.io over https, with a bearer only when there is a token", async () => {
     const seen = [];
     const fetchImpl = async (url, options) => {

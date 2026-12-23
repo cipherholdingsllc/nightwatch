@@ -92,7 +92,8 @@ function main() {
   if (positionals.length !== 1) throw new Error("usage: node src/publish.mjs <run-id> [--partial]");
   const [runId] = positionals;
   const runDir = runDirectory(runId);
-  const target = path.join(root, "runs/published", runId);
+  // Named after the checked folder, so that the raw argument never reaches the file system.
+  const target = path.join(root, "runs/published", path.basename(runDir));
   const names = publishRun({ runDir, target, partial: values.partial });
   console.log(`published ${names.length} files to ${path.relative(root, target)}`);
 }

@@ -130,11 +130,25 @@ export async function fetchSonarJson(url, { fetchImpl = fetch, token = process.e
   return JSON.parse(await readBounded(response));
 }
 
+// Without a token, a project we may not see also answers 200 with an empty list.
+async function requireVisible(project, fetchJson) {
+  const query = new URLSearchParams({ component: project });
+  const hidden = "the project is not visible";
+  let response;
+  try {
+    response = await fetchJson(`https://sonarcloud.io/api/components/show?${query}`);
+  } catch (error) {
+    throw new Error(hidden, { cause: error });
+  }
+  if (response?.component?.key !== project) throw new Error(hidden);
+}
+
 async function fromApi({ project, fetchJson }) {
   if (!project) throw new Error("no project key");
   const query = new URLSearchParams({ componentKeys: project, resolved: "false", ps: "100" });
   const response = await fetchJson(`https://sonarcloud.io/api/issues/search?${query}`);
   if (!Array.isArray(response?.issues)) throw new Error("unexpected answer");
+  if (response.issues.length === 0) await requireVisible(project, fetchJson);
   const total = response.total ?? response.paging?.total;
   const note = total > response.issues.length ? "only the first page of issues was read" : "";
   return { issues: parseIssues(response), note };
@@ -146,7 +160,8 @@ async function fromCheck({ commit, github }) {
   // A missing or unfinished check says nothing, so it must not look like "no issues".
   if (gate?.status !== "passed" && gate?.status !== "failed") throw new Error(`check is ${gate?.status ?? "missing"}`);
   if (!Array.isArray(gate.annotations)) throw new Error("unexpected answer");
-  return { issues: parseAnnotations(gate.annotations), note: "" };
+  // An empty list here does not speak for older lines, and the reader must know that.
+  return { issues: parseAnnotations(gate.annotations), note: "the check covers new code only" };
 }
 
 // The repository is already bound into `github`, so it is not needed separately here.
