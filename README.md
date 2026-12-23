@@ -4,6 +4,8 @@
 
 NightWatch fixes your code overnight, and proves every fix.
 
+**Want to see how it started?** [The first prompts Tirion got, word for word](PROMPTS.md).
+
 At night, two agents called Scout and Triage test the project and check any failure again before they report it. A repair crew of Picker, Fixer and Gatekeeper takes small SonarQube issues and turns them into pull requests. In the morning a person reads the results. The crew never merges; merging is decided outside the crew, by a person or under a rule a person has set.
 
 ## How one repair works
