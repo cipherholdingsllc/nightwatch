@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { dispatchTask, runChild } from "./agents.mjs";
@@ -31,6 +31,16 @@ function readInput(file) {
   }
 }
 
+/** The checked path of the export, or null if there is nothing of that name. A link that leads nowhere stays an error. */
+function sonarExport(name) {
+  try {
+    return insideFolder(process.cwd(), name);
+  } catch (error) {
+    if (error.code !== "ENOENT" || lstatSync(name, { throwIfNoEntry: false })) throw error;
+    return null;
+  }
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const { values, positionals } = parseArgs({
@@ -53,7 +63,7 @@ async function main() {
     console.log(`${result.status}; local quality ${result.quality}; report: ${path.relative(root, result.report)}`);
     if (result.status !== "COMPLETE" || result.quality !== "CLEAN") process.exitCode = 1;
   } else if (command === "report") {
-    const sonarFile = values.sonar ? insideFolder(process.cwd(), values.sonar) : undefined;
+    const sonarFile = values.sonar ? sonarExport(values.sonar) : undefined;
     const runId = values.run ?? listRuns().sort((a, b) => statSync(runDirectory(a)).birthtimeMs - statSync(runDirectory(b)).birthtimeMs).at(-1);
     if (!runId) throw new Error("no runs found");
     const options = { sonarFile, revision: values.revision };

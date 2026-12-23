@@ -20,6 +20,13 @@ mkdirSync(neighbour);
 writeFileSync(path.join(folder, "plain.tap"), "ok 1 - a\n1..1\n");
 writeFileSync(outside, "not ok 1 - do-not-print\n1..1\n");
 symlinkSync(outside, path.join(folder, "link.tap"));
+// Linked folders, one with its target inside and one outside; a ".." after the link starts at the target.
+mkdirSync(path.join(folder, "real/deeper"), { recursive: true });
+mkdirSync(path.join(neighbour, "deeper"));
+symlinkSync(path.join(folder, "real/deeper"), path.join(folder, "linked"));
+symlinkSync(path.join(neighbour, "deeper"), path.join(folder, "away"));
+for (const directory of [folder, path.join(folder, "real"), neighbour]) writeFileSync(path.join(directory, "same-name.tap"), "ok 1 - a\n1..1\n");
+symlinkSync(path.join(neighbour, "absent.json"), path.join(folder, "dangling.json"));
 
 const REFUSED = /the file must lie inside the folder you run this from/;
 const cli = (...args) => spawnSync(process.execPath, [path.join(root, "src/cli.mjs"), ...args], { cwd: folder, encoding: "utf8", timeout: 30_000 });
@@ -36,6 +43,17 @@ describe("insideFolder", () => {
     for (const name of ["../bc/secret.tap", outside, "link.tap", ".", ".."]) assert.throws(() => insideFolder(folder, name), REFUSED, name);
   });
 
+  it("follows a linked folder before the '..' after it", () => {
+    assert.equal(insideFolder(folder, "linked/../same-name.tap"), path.join(folder, "real/same-name.tap"));
+    assert.throws(() => insideFolder(folder, "away/../same-name.tap"), REFUSED);
+  });
+
+  it("accepts a file below the root directory, but not the root itself", () => {
+    const top = path.parse(temporary).root;
+    assert.equal(insideFolder(top, outside), outside);
+    assert.throws(() => insideFolder(top, top), REFUSED);
+  });
+
   it("refuses a missing file", () => {
     assert.throws(() => insideFolder(folder, "absent.tap"), /ENOENT/);
   });
@@ -49,13 +67,19 @@ describe("command line file names", () => {
   });
 
   it("exits with 2 and prints no content for a file outside", () => {
-    for (const args of [["summarize", outside], ["summarize", "link.tap"], ["report", "--sonar", outside]]) {
+    for (const args of [["summarize", outside], ["summarize", "link.tap"], ["report", "--sonar", outside], ["report", "--sonar", "link.tap"]]) {
       const result = cli(...args);
       assert.equal(result.status, 2, args.join(" "));
       assert.equal(result.stdout, "");
       assert.match(result.stderr, REFUSED);
       assert.doesNotMatch(result.stderr, /do-not-print/);
     }
+  });
+
+  it("exits with 2 for a report on a link that leads nowhere", () => {
+    const result = cli("report", "--sonar", "dangling.json");
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /ENOENT/);
   });
 
   it("exits with 2 for a missing file and for a directory", () => {

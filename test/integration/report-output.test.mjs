@@ -11,7 +11,7 @@ import { root } from "../../src/state.mjs";
 
 const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
-const report = (runId) => spawnSync(process.execPath, ["src/cli.mjs", "report", "--run", runId], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
+const report = (runId, ...args) => spawnSync(process.execPath, ["src/cli.mjs", "report", "--run", runId, ...args], { cwd: root, env, encoding: "utf8", timeout: 60_000 });
 
 const created = [];
 after(() => {
@@ -38,6 +38,13 @@ describe("report command", () => {
     assert.equal(result.status, 1, result.stderr); // a run that never started is NOT CLEAN
     assert.ok(Buffer.byteLength(result.stdout) > 64 * 1024);
     assert.equal(result.stdout, `${readFileSync(path.join(runDirectory(runId), "public/report.md"), "utf8")}\n`);
+  });
+
+  it("reports a missing SonarQube export as pending", () => {
+    // With a revision, because without one the report names that as the reason.
+    const result = report(newRun(), "--sonar", "absent.json", "--revision", "a".repeat(40));
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /SonarQube: PENDING — export is missing or unreadable/);
   });
 
   const manipulated = {
