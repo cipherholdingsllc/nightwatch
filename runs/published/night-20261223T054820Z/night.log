@@ -1,0 +1,14 @@
+NIGHTWATCH  night-20261223T054820Z
+every line below is computed from saved records; see journal and ledger
+2026-12-22
+  21:48  system     night shift started, planned for 6 h 30 min
+  21:59  scout      12 test jobs done, 880 random reports checked
+  22:59  scout      60 test jobs done, 4,320 random reports checked
+  23:59  scout      60 test jobs done, 4,320 random reports checked
+2026-12-23
+  00:59  scout      60 test jobs done, 4,320 random reports checked
+  01:58  scout      59 test jobs done, 4,240 random reports checked
+  02:59  scout      61 test jobs done, 4,400 random reports checked
+  03:59  scout      60 test jobs done, 4,320 random reports checked
+  04:18  scout      19 test jobs done, 1,280 random reports checked
+  04:18  system     shift finished: COMPLETE
