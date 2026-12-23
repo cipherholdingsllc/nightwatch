@@ -110,6 +110,7 @@ A file given to `npm run summarize` or `--sonar` must lie in the folder the comm
 | Run | Version | What ran | Log |
 | --- | --- | --- | --- |
 | `night-20261223T054820Z`: 2026-12-22 21:48 to 2026-12-23 04:18 local time (Pacific), 6 h 30 min in one piece, no restart | commit `92d4151`, the first version, before pull request 1 | Scout and Triage only, with fixed rules and no language model. 391 jobs, 28,080 random test reports, 40 runs of the test suite, no problem found. The repair crew did not exist yet in this version | [night.log](runs/published/night-20261223T054820Z/night.log), [report.md](runs/published/night-20261223T054820Z/report.md) |
+| `night2-20261223`: 2026-12-23 03:36 to 09:42 local time (Pacific), 6 h 5 min in one piece, no restart | commit `b0171b4`, after pull request 1 | Test night and repair crew. Status COMPLETE; the final test suite passed. Scout and Triage, with fixed rules and no language model: 361 jobs, 25,920 random test reports, 37 runs of the test suite. The repair crew: three repairs, pull requests 2, 3 and 5, all merged. Pull request 5 failed SonarQube once and passed on the second try. The report says NOT CLEAN, because one job failed: job 139 at 05:56. The disk of the computer was full because of another program, so five tests failed. All five passed when they were run again. Triage called four of them intermittent and one inconclusive. Five starts were skipped because the job before them took too long; the log names them. The longest gap between two signs of life was 268 seconds, near the end, when the computer was busy with other work, such as making the demo video | [night.log](runs/published/night2-20261223/night.log), [report.md](runs/published/night2-20261223/report.md), [journal.jsonl](runs/published/night2-20261223/journal.jsonl), [repairs-ledger.jsonl](runs/published/night2-20261223/repairs-ledger.jsonl) |
 | `crew2-20261223`: 2026-12-23 04:02 to 04:57 local time (Pacific), 55 minutes | commit `f237230`, after pull request 6 | The repair crew alone, six repairs. Four were merged (pull requests 7, 10, 13 and 14). Pull request 8 passed SonarQube on the second try but conflicts with 7. Pull request 11 failed SonarQube twice and was put aside | [night.log](runs/published/crew2-20261223/night.log), [repairs-ledger.jsonl](runs/published/crew2-20261223/repairs-ledger.jsonl) |
 
 Nobody touched the first run between its start and its end. The journal, the receipts, the events and the report are unchanged copies of what the run wrote. `night.log` was written afterwards from those records by the newer version, because the first version had no readable log. The first version's records are not hash-chained. The newer version's records are. The report says that SonarQube is pending. The project was not connected to SonarQube until after the run had started.
@@ -120,9 +121,7 @@ Check the copies:
 cd runs/published/night-20261223T054820Z && shasum -a 256 -c SHA256SUMS
 ```
 
-The same check works in the folder of the second run; its ledger is hash-chained, and `HEADS` holds the last hash.
-
-The run `night2-20261223`, with a test night and a repair crew together, is added when it is finished.
+The same check works in the folder of `crew2-20261223`; its ledger is hash-chained, and `HEADS` holds the last hash.
 
 The last open finding, which pull request 8 was about, was fixed in pull request 15.
 
@@ -158,10 +157,13 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 - The leash cannot stop a program that moves itself out of its process group, or one whose leash was itself killed with `kill -9`.
 - Checks that run again after a crash use the same folder. They could overlap for a moment with checks left over from before.
 - The check that a file lies in the folder and the opening of the file are two steps. Somebody who can change the folder in between can still swap the file.
+- NightWatch does not check the free disk space before it starts a job.
 
 ## Made with
 
 Tirion CLI wrote the application code and tests. Omega 1.9.0 runs the agents. SonarQube Cloud is the quality gate. Claude Code planned the work, wrote the requests for Tirion and checked the results independently. Claude Code also merged green pull requests as described above. The Devin GitHub app reviews pull requests in this repository automatically. It wrote none of the code. Its reviews of pull requests 1 to 16 listed 23 possible issues. Claude Code checked each one. Tirion fixed 21 of them, in pull requests 6, 9, 12, 16 and 17. For 14 of the 21, the code had already been merged: nine notes on pull request 1, and five on pull requests 6, 7 and 12. The other two are described under "Limits".
+
+Claude Code recorded and edited the demo video. The voice is an AI voice from ElevenLabs. Claude Code drew the title and the ending. A short recap video uses one AI video clip from Higgsfield. The terminal and web page recordings are real.
 
 ## License
 
