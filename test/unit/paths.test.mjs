@@ -26,7 +26,6 @@ mkdirSync(path.join(neighbour, "deeper"));
 symlinkSync(path.join(folder, "real/deeper"), path.join(folder, "linked"));
 symlinkSync(path.join(neighbour, "deeper"), path.join(folder, "away"));
 for (const directory of [folder, path.join(folder, "real"), neighbour]) writeFileSync(path.join(directory, "same-name.tap"), "ok 1 - a\n1..1\n");
-symlinkSync(path.join(neighbour, "absent.json"), path.join(folder, "dangling.json"));
 
 const REFUSED = /the file must lie inside the folder you run this from/;
 const cli = (...args) => spawnSync(process.execPath, [path.join(root, "src/cli.mjs"), ...args], { cwd: folder, encoding: "utf8", timeout: 30_000 });
@@ -74,12 +73,6 @@ describe("command line file names", () => {
       assert.match(result.stderr, REFUSED);
       assert.doesNotMatch(result.stderr, /do-not-print/);
     }
-  });
-
-  it("exits with 2 for a report on a link that leads nowhere", () => {
-    const result = cli("report", "--sonar", "dangling.json");
-    assert.equal(result.status, 2);
-    assert.match(result.stderr, /ENOENT/);
   });
 
   it("exits with 2 for a missing file and for a directory", () => {

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { dispatchTask, runChild } from "./agents.mjs";
@@ -31,12 +31,12 @@ function readInput(file) {
   }
 }
 
-/** The checked path of the export, or null if there is nothing of that name. A link that leads nowhere stays an error. */
+/** The checked path of the export, or null if there is no file to read: nothing of that name, or a link that leads nowhere. */
 function sonarExport(name) {
   try {
     return insideFolder(process.cwd(), name);
   } catch (error) {
-    if (error.code !== "ENOENT" || lstatSync(name, { throwIfNoEntry: false })) throw error;
+    if (error.code !== "ENOENT") throw error;
     return null;
   }
 }

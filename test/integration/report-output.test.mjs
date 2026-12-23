@@ -1,7 +1,7 @@
 // The report command as a real process: its whole output through a pipe, and a manipulated identity.json.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { chainWriter } from "../../src/ledger.mjs";
@@ -45,6 +45,20 @@ describe("report command", () => {
     const result = report(newRun(), "--sonar", "absent.json", "--revision", "a".repeat(40));
     assert.equal(result.status, 1, result.stderr);
     assert.match(result.stdout, /SonarQube: PENDING — export is missing or unreadable/);
+  });
+
+  it("reports a SonarQube export that is a link leading nowhere as pending", () => {
+    const runId = newRun();
+    // In the folder the command runs in, under names no other process uses.
+    const link = path.join(root, `dangling-${process.pid}.json`);
+    symlinkSync(path.join(root, `absent-${process.pid}.json`), link);
+    try {
+      const result = report(runId, "--sonar", path.basename(link), "--revision", "a".repeat(40));
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stdout, /SonarQube: PENDING — export is missing or unreadable/);
+    } finally {
+      unlinkSync(link);
+    }
   });
 
   const manipulated = {
