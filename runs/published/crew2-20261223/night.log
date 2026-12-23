@@ -1,0 +1,63 @@
+NIGHTWATCH  crew2-20261223
+every line below is computed from saved records; see journal and ledger
+2026-12-23
+  04:02  picker     chose a small one: Simplify this regular expression to reduce its runtime, as it h (src/summarize.mjs line 25)
+  04:02  fixer      Tirion is fixing it
+  04:03  fixer      Tirion finished: 1 file, +18 -4 lines, 44 seconds
+  04:07  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:08  github     pull request 7 opened
+  04:08  sonarqube  waiting for the quality gate
+  04:08  sonarqube  quality gate: PASSED
+  04:08  system     ready for a person to merge
+  04:08  picker     chose a small one: Simplify this regular expression to reduce its runtime, as it h (src/summarize.mjs line 64)
+  04:08  fixer      Tirion is fixing it
+  04:09  fixer      Tirion finished: 1 file, +5 -4 lines, 18 seconds
+  04:14  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:14  github     pull request 8 opened
+  04:14  sonarqube  waiting for the quality gate
+  04:14  sonarqube  quality gate: FAILED, trying once more
+  04:14  fixer      Tirion is fixing it
+  04:15  fixer      Tirion finished: 1 file, +21 -4 lines, 41 seconds
+  04:21  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:21  github     new try sent to pull request 8
+  04:21  sonarqube  waiting for the quality gate
+  04:22  sonarqube  quality gate: PASSED
+  04:22  system     ready for a person to merge
+  04:22  picker     chose a small one: Simplify this regular expression to reduce its runtime, as it (src/summarize.mjs line 106)
+  04:22  fixer      Tirion is fixing it
+  04:22  fixer      Tirion finished: 1 file, +3 -1 lines, 24 seconds
+  04:28  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:28  github     pull request 10 opened
+  04:28  sonarqube  waiting for the quality gate
+  04:29  sonarqube  quality gate: PASSED
+  04:29  system     ready for a person to merge
+  04:30  picker     chose a small one: Simplify this regular expression to reduce its runtime, as it (src/summarize.mjs line 114)
+  04:30  fixer      Tirion is fixing it
+  04:30  fixer      Tirion finished: 1 file, +1 -1 lines, 18 seconds
+  04:35  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:35  github     pull request 11 opened
+  04:35  sonarqube  waiting for the quality gate
+  04:36  sonarqube  quality gate: FAILED, trying once more
+  04:36  fixer      Tirion is fixing it
+  04:36  fixer      Tirion finished: 1 file, +1 -1 lines, 36 seconds
+  04:42  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:42  github     new try sent to pull request 11
+  04:42  sonarqube  waiting for the quality gate
+  04:42  sonarqube  quality gate: FAILED
+  04:42  system     put aside: SonarQube failed the last allowed round
+  04:42  picker     chose a small one: Simplify this regular expression to reduce its runtime, as it (src/summarize.mjs line 117)
+  04:42  fixer      Tirion is fixing it
+  04:43  fixer      Tirion finished: 1 file, +2 -2 lines, 17 seconds
+  04:49  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:49  github     pull request 13 opened
+  04:49  sonarqube  waiting for the quality gate
+  04:50  sonarqube  quality gate: PASSED
+  04:50  system     ready for a person to merge
+  04:51  picker     chose a small one: Simplify this regular expression to reduce its runtime, as it (src/summarize.mjs line 189)
+  04:51  fixer      Tirion is fixing it
+  04:52  fixer      Tirion finished: 1 file, +1 -1 lines, 15 seconds
+  04:57  checks     all tests passed, 192 of 192 old jobs gave the same answers
+  04:57  github     pull request 14 opened
+  04:57  sonarqube  waiting for the quality gate
+  04:57  sonarqube  quality gate: PASSED
+  04:57  system     ready for a person to merge
