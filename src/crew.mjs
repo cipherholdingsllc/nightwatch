@@ -13,10 +13,11 @@ import { fetchIssues, parseAnnotations, pickSafe } from "./issues.mjs";
 import { appendRecord, chainProblems, headOf, readLedger } from "./ledger.mjs";
 import { redact, runCommand } from "./process.mjs";
 import { apply, nextAction, replay } from "./repair-model.mjs";
-import { isRunId } from "./run-files.mjs";
+import { isReservedRunId } from "./run-files.mjs";
 import { acquireLock, root } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
+const RUN_ID = /^[A-Za-z0-9][\w-]{0,63}$/;
 const ABSOLUTE_PATH = /(^|[\s'"(=:])\/[^\s'"()]+/g;
 const HANDOFF = /HANDOFF:([\w-]+):([0-9a-f]{64})/g;
 const POLICY_ID = "nightwatch:crew-policy";
@@ -32,7 +33,8 @@ const OWNERS = { pick: "picker", fix: "fixer", check: "fixer", push: "gatekeeper
 class Stopped extends Error {}
 
 export function crewDirectory(runId, runsRoot = path.join(root, "runs")) {
-  if (typeof runId !== "string" || !isRunId(runId)) throw new Error("HOLD: untrusted run ID");
+  if (isReservedRunId(runId)) throw new Error("HOLD: untrusted run ID");
+  if (typeof runId !== "string" || !RUN_ID.test(runId)) throw new Error("HOLD: untrusted run ID");
   return path.join(runsRoot, runId, "repairs");
 }
 

@@ -46,19 +46,22 @@ const shiftFile = (runDir) => path.join(runDir, "state/shift.jsonl");
 const ledgerOf = (runDir) => path.join(runDir, "repairs/ledger.jsonl");
 const isComplete = (runDir) => readLines(receiptsFile(runDir)).some((r) => r.type === "stop" && r.status === "COMPLETE");
 
+/** Where a child writes how it ended. */
+const recordsOf = (runDir, name) => readLines(name === "crew" ? ledgerOf(runDir) : receiptsFile(runDir));
+
 /** Exit code 1 is also what a crash gives, so it counts as an end only when the child recorded one. */
-function endedNormally(runDir, name, { code, signal }) {
+function endedNormally(runDir, name, { code, signal, before }) {
   if (name === "night" && isComplete(runDir)) return true;
   if (signal !== null || (code !== 0 && code !== 1)) return false;
+  // Only a record this child wrote says anything about how it ended.
+  const last = recordsOf(runDir, name).slice(before).at(-1);
   if (name === "crew") {
-    const last = readLines(ledgerOf(runDir)).at(-1);
     const recorded = last?.type === "crew.stopped";
     // A crew that stopped on a signal nobody here sent is started again.
     if (recorded && last.reason === "stopped by signal") return false;
     return code === 0 || recorded;
   }
   if (code === 0) return true;
-  const last = readLines(receiptsFile(runDir)).at(-1);
   // A night that stopped on a signal nobody here sent is started again.
   return last?.type === "stop" && !last.stoppedBySignal;
 }
@@ -120,13 +123,14 @@ function waitForEnd(child, { signal, graces }) {
 async function runOnce(shift, name) {
   shift.segments[name] = (shift.segments[name] ?? 0) + 1;
   const segment = shift.segments[name];
+  const before = recordsOf(shift.runDir, name).length;
   // Detached, so a terminal's Ctrl-C reaches only the shift, which then stops the children in order.
   const child = spawn(process.execPath, shift.commands[name](), { cwd: root, stdio: ["ignore", "ignore", "inherit", "ipc"], detached: true });
   const ended = waitForEnd(child, shift);
   appendLine(shiftFile(shift.runDir), { type: "child.started", child: name, segment, code: null, signal: null, pid: child.pid ?? null });
   const end = await ended;
   appendLine(shiftFile(shift.runDir), { type: "child.ended", child: name, segment, ...end });
-  return { segment, ...end };
+  return { segment, before, ...end };
 }
 
 /** Resolves false when this child must not be started again. */

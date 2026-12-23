@@ -9,7 +9,7 @@ import { caseSpec, seedFrom, TIMEZONES } from "./campaign.mjs";
 import { completedList, eventLetter, historyProblem, splitPasses } from "./history.mjs";
 import { assessRun, writeReport } from "./report.mjs";
 import { openRecords } from "./run-chain.mjs";
-import { eventsFile, journalFile, loadIdentity, observedMs, runDirectory } from "./run-files.mjs";
+import { eventsFile, isRunId, journalFile, loadIdentity, observedMs, runDirectory } from "./run-files.mjs";
 import { acquireLock, isAlive, readLines, readSealed, root, treeHash, writeAtomic } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
@@ -375,4 +375,10 @@ export async function executeRun(runId, { demo = {}, log = () => {} } = {}) {
   }
 }
 
-export const listRuns = () => (existsSync(path.join(root, "runs")) ? readdirSync(path.join(root, "runs")).filter((id) => existsSync(path.join(root, "runs", id, "identity.json"))) : []);
+/** Folders of `runsRoot` that hold a run. Others, such as an old runs/published/, are left out. */
+export function runsIn(runsRoot) {
+  if (!existsSync(runsRoot)) return [];
+  return readdirSync(runsRoot).filter((id) => isRunId(id) && existsSync(path.join(runsRoot, id, "identity.json")));
+}
+
+export const listRuns = () => runsIn(path.join(root, "runs"));

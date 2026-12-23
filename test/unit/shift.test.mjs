@@ -176,6 +176,38 @@ test("a crew stopped by a signal from outside is started again", async (t) => {
   assert.deepEqual(of(records(), "child.ended", "crew").map((r) => r.code), [0, 0]);
 });
 
+test("a crew that fails without writing is not ended by an earlier crew.stopped", async (t) => {
+  for (const reason of ["time is up", "stopped by signal"]) {
+    const { options, records, runDir } = setup(t, { crew: "process.exit(1);" });
+    mkdirSync(path.join(runDir, "repairs"));
+    appendLine(path.join(runDir, "repairs/ledger.jsonl"), { type: "crew.stopped", reason });
+    assert.deepEqual(await runShift(options), { status: "gave-up" }, reason);
+    assert.equal(of(records(), "child.started", "crew").length, 4, reason);
+  }
+});
+
+test("a night that fails without writing is not ended by an earlier stop", async (t) => {
+  const { options, records, runDir } = setup(t, { night: "process.exit(1);" });
+  appendLine(path.join(runDir, "state/receipts.jsonl"), { type: "stop", status: "PARTIAL", segment: 1, stoppedBySignal: false });
+  assert.deepEqual(await runShift(options), { status: "gave-up" });
+  assert.equal(of(records(), "child.started", "night").length, 4);
+});
+
+test("an earlier stop by signal does not restart a crew that exits with 0", async (t) => {
+  const { options, records, runDir } = setup(t, { crew: "" });
+  mkdirSync(path.join(runDir, "repairs"));
+  appendLine(path.join(runDir, "repairs/ledger.jsonl"), { type: "crew.stopped", reason: "stopped by signal" });
+  await runShift(options);
+  assert.equal(of(records(), "child.started", "crew").length, 1);
+});
+
+test("a crew that records its stop and exits with 1 is not started again", async (t) => {
+  const crew = appends("repairs/ledger.jsonl", { type: "crew.stopped", reason: "time is up" }, "process.exitCode = 1;");
+  const { options, records } = setup(t, { crew });
+  await runShift(options);
+  assert.deepEqual(of(records(), "child.ended", "crew").map((r) => r.code), [1]);
+});
+
 test("a resumed shift does not start beside a child of the old one", async (t) => {
   const { options, records, runDir } = setup(t, { night: "" });
   // This test process stands in for the old child: it is certainly alive and must not be signalled.
