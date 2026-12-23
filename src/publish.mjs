@@ -4,9 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { headOf } from "./ledger.mjs";
 import { writeNightLog } from "./nightlog.mjs";
 import { hasCredential, redact } from "./process.mjs";
-import { eventsFile, journalFile, ledgerPath, receiptsFile, runDirectory } from "./run-files.mjs";
+import { eventsFile, journalFile, ledgerPath, loadIdentity, receiptsFile, runDirectory } from "./run-files.mjs";
 import { readLines, root } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
@@ -44,6 +45,19 @@ function collect(runDir, stopped) {
   return listed.filter(([, file]) => existsSync(file)).map(([name, file]) => ({ name, text: readFileSync(file, "utf8") }));
 }
 
+const CHAINED = new Set(["journal.jsonl", "receipts.jsonl"]);
+
+// Taken from the copied text, so that the heads always belong to the published logs.
+function headsFile(files) {
+  const rows = files
+    .filter(({ name }) => CHAINED.has(name))
+    .map(({ name, text }) => {
+      const last = text.split("\n").slice(0, -1).findLast(Boolean);
+      return `${headOf(last ? [JSON.parse(last)] : [])}  ${name}\n`;
+    });
+  return { name: "HEADS", text: rows.join("") };
+}
+
 // The message names the file and the kind of problem, never the text that was found.
 function scan({ name, text }, home) {
   const found = PROBLEMS.find(([, has]) => has(text, home));
@@ -68,8 +82,9 @@ export function publishRun({ runDir, target, partial = false, home = os.homedir(
   writeNightLog(runDir);
   const files = collect(runDir, stopped).map((file) => (!stopped && file.name === "night.log" ? { ...file, text: PARTIAL_LINE + file.text } : file));
   for (const file of files) scan(file, home);
-  write(target, files);
-  return [...files.map((file) => file.name), "SHA256SUMS"];
+  const all = loadIdentity(runDir).chained === true ? [...files, headsFile(files)] : files;
+  write(target, all);
+  return [...all.map((file) => file.name), "SHA256SUMS"];
 }
 
 function main() {

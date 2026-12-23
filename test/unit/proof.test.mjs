@@ -7,8 +7,9 @@ import { after, describe, it } from "node:test";
 import { classify, dispatchTask, paths, POLICY_ID } from "../../src/agents.mjs";
 import { seedFrom } from "../../src/campaign.mjs";
 import { assessRun, buildReport } from "../../src/report.mjs";
-import { appendRecord } from "../../src/ledger.mjs";
-import { createRun, executeRun, identityDigest, journalFile, loadIdentity, matchesPlan, planJob, runDirectory, verifyRun } from "../../src/runner.mjs";
+import { appendRecord, chainProblems } from "../../src/ledger.mjs";
+import { openRecords } from "../../src/run-chain.mjs";
+import { createRun, executeRun, identityDigest, journalFile, loadIdentity, matchesPlan, planJob, receiptsFile, runDirectory, verifyRun } from "../../src/runner.mjs";
 import { appendLine, readLines, root, treeHash, writeSealed } from "../../src/state.mjs";
 import { sha256 } from "../../src/summarize.mjs";
 
@@ -18,12 +19,12 @@ const omega = JSON.parse(readFileSync(path.join(root, "node_modules/@future-agi/
 let counter = 0;
 
 /** Writes a healthy one-job run (its only job is the final suite), with hooks to damage it. */
-function synthetic({ edit = () => {}, suiteStatus = "ok", finalCheck = "passed" } = {}) {
+function synthetic({ edit = () => {}, suiteStatus = "ok", finalCheck = "passed", chained = false } = {}) {
   const runId = `synthetic-${(counter += 1)}`;
   const runDir = path.join(temporary, runId);
   mkdirSync(path.join(runDir, "state/jobs"), { recursive: true });
   const config = { durationMs: 1000, intervalMs: 1000, casesPerBatch: 1, maxSize: 10, suiteEvery: 1, controls: false, maxJobs: 0 };
-  const identity = { runId, tree: treeHash(), campaignSeed: seedFrom(runId), config, configDigest: sha256(JSON.stringify(config)), node: process.version, omega, policy: POLICY_ID, model: "none" };
+  const identity = { runId, tree: treeHash(), campaignSeed: seedFrom(runId), config, configDigest: sha256(JSON.stringify(config)), node: process.version, omega, policy: POLICY_ID, model: "none", ...(chained ? { chained } : {}) };
   const job = { ...planJob(identity, 0, path.join(runDirectory(runId), "state/scratch")), final: true };
   const jobId = job.jobId;
   const files = paths(runDir, jobId);
@@ -67,8 +68,19 @@ function synthetic({ edit = () => {}, suiteStatus = "ok", finalCheck = "passed" 
     ],
   };
   edit(state, { files, job, identity });
-  for (const [name, records] of Object.entries(state)) for (const record of records) appendLine(path.join(runDir, `state/${name}.jsonl`), record);
+  if (chained) writeChained(runDir, identity, state);
+  else for (const [name, records] of Object.entries(state)) for (const record of records) appendLine(path.join(runDir, `state/${name}.jsonl`), record);
   return { runDir, job, identity };
+}
+
+/** As a night writes them: the start receipt before the journal, the later receipts after it. */
+function writeChained(runDir, identity, { journal, events, receipts }) {
+  const records = openRecords(runDir, identity);
+  const [start, ...rest] = receipts;
+  records.receipt(start);
+  journal.forEach(records.record);
+  rest.forEach(records.receipt);
+  for (const event of events) appendLine(path.join(runDir, "state/events.jsonl"), event);
 }
 
 describe("proof and local quality", () => {
@@ -319,7 +331,7 @@ describe("the scratch path of a saved job", () => {
     const job = planJob(loadIdentity(runDir), 0, elsewhere(runId));
     mkdirSync(path.join(runDir, "state/jobs"), { recursive: true });
     writeFileSync(paths(runDir, job.jobId).job, JSON.stringify(job));
-    appendLine(journalFile(runDir), { type: "job.start", jobId: job.jobId });
+    openRecords(runDir, loadIdentity(runDir)).record({ type: "job.start", jobId: job.jobId });
     await executeRun(runId);
     const journal = readLines(journalFile(runDir));
     assert.equal(journal.find((e) => e.type === "job.held")?.reason, "saved job names another scratch directory");
@@ -385,6 +397,125 @@ describe("the report and the repair ledger", () => {
 
   it("still says that no language model was called without a ledger", () => {
     assert.match(buildReport(synthetic().runDir), /No language model was called/);
+  });
+});
+
+const linesOf = (file) => readFileSync(file, "utf8").split("\n").filter(Boolean);
+const rewrite = (file, change) => writeFileSync(file, change(linesOf(file)).map((line) => `${line}\n`).join(""));
+
+describe("the chained journal and receipts", () => {
+  const missed = (slot) => ({ type: "slot.missed", slot, segment: 1 });
+  const chainedRun = () => synthetic({ chained: true, edit: (state) => state.journal.splice(-1, 0, missed(1), missed(2)) });
+  const change = (type, fields) => (lines) =>
+    lines.map((line) => {
+      const record = JSON.parse(line);
+      return record.type === type ? JSON.stringify({ ...record, ...fields }) : line;
+    });
+  const firstMissed = (lines) => lines.findIndex((line) => line.includes("slot.missed"));
+
+  it("is clean when untouched and reports both heads", () => {
+    const { runDir } = chainedRun();
+    assert.deepEqual(assessRun(runDir).problems, []);
+    const head = (file) => JSON.parse(linesOf(file).at(-1)).hash.slice(0, 16);
+    assert.ok(buildReport(runDir).includes(`- chain heads: journal ${head(journalFile(runDir))}, receipts ${head(receiptsFile(runDir))}`));
+  });
+
+  const edits = [
+    ["a changed heartbeat time", receiptsFile, change("heartbeat", { at: "2020-01-01T00:00:00.000Z" })],
+    ["a changed heartbeat elapsedMs", receiptsFile, change("heartbeat", { elapsedMs: 901 })],
+    ["a changed observed total", receiptsFile, change("stop", { totalObservedMs: 1101 })],
+    ["a changed final check", receiptsFile, change("stop", { finalCheck: "failed" })],
+    ["a removed missed slot", journalFile, (lines) => lines.toSpliced(firstMissed(lines), 1)],
+    ["a repeated missed slot", journalFile, (lines) => lines.toSpliced(firstMissed(lines), 0, lines[firstMissed(lines)])],
+    ["swapped missed slots", journalFile, (lines) => lines.with(firstMissed(lines), lines[firstMissed(lines) + 1]).with(firstMissed(lines) + 1, lines[firstMissed(lines)])],
+    ["a cut journal tail", journalFile, (lines) => lines.slice(0, -1)],
+    ["an unchained record", journalFile, (lines) => [...lines, JSON.stringify(missed(3))]],
+  ];
+  for (const [name, fileOf, edit] of edits) {
+    it(`is NOT CLEAN after ${name}`, () => {
+      const { runDir } = chainedRun();
+      rewrite(fileOf(runDir), edit);
+      const { quality, problems } = assessRun(runDir);
+      assert.equal(quality, "NOT CLEAN");
+      assert.ok(problems.some((p) => / chain: .+ \(\d+ in all\)$/.test(p)), problems.join("; "));
+    });
+  }
+
+  it("is NOT CLEAN after the chained mark is removed", () => {
+    const { runDir, identity } = chainedRun();
+    writeFileSync(path.join(runDir, "identity.json"), JSON.stringify({ ...identity, chained: undefined }));
+    const { quality, problems } = assessRun(runDir);
+    assert.equal(quality, "NOT CLEAN");
+    assert.ok(problems.some((p) => p.startsWith("journal chain:")) && problems.some((p) => p.startsWith("receipts chain:")));
+  });
+
+  it("still accepts an older unchained run and says so", () => {
+    const { runDir } = synthetic();
+    assert.deepEqual(assessRun(runDir).problems, []);
+    assert.match(buildReport(runDir), /- segments: .*\n- the records of this run are not chained\n/);
+  });
+});
+
+describe("resuming a chained run", () => {
+  const config = { durationMs: 1000, intervalMs: 100, casesPerBatch: 1, maxSize: 10, suiteEvery: 100, maxJobs: 1 };
+  let resumes = 0;
+
+  /** One started job that the resume holds (its scratch is elsewhere), so that no worker is launched. */
+  function started(t, { older = false } = {}) {
+    resumes += 1;
+    const runId = createRun(`chain-${process.pid}-${Date.now()}-${resumes}`, config);
+    const runDir = runDirectory(runId);
+    t.after(() => rmSync(runDir, { recursive: true, force: true }));
+    if (older) {
+      const file = path.join(runDir, "identity.json");
+      const identity = { ...loadIdentity(runDir), chained: undefined };
+      rmSync(file);
+      writeFileSync(file, JSON.stringify(identity));
+    }
+    const identity = loadIdentity(runDir);
+    const job = planJob(identity, 0, path.join(path.sep, "another", "runs", runId, "state", "scratch"));
+    mkdirSync(path.join(runDir, "state/jobs"), { recursive: true });
+    writeFileSync(paths(runDir, job.jobId).job, JSON.stringify(job));
+    const records = openRecords(runDir, identity);
+    records.receipt({ type: "start", segment: 1, elapsedMs: 0, identity: identityDigest(identity) });
+    records.record({ type: "job.start", jobId: job.jobId });
+    records.record({ type: "slot.missed", slot: 1, segment: 1 });
+    records.receipt({ type: "heartbeat", segment: 1, elapsedMs: 1, jobId: "job-unused" });
+    return { runId, runDir, files: [journalFile(runDir), receiptsFile(runDir)] };
+  }
+
+  const tear = (file) => writeFileSync(file, '{"seq":9,"at"', { flag: "a" });
+
+  it("continues a valid chain after a torn last line in either file", async (t) => {
+    const { runId, runDir, files } = started(t);
+    files.forEach(tear);
+    await executeRun(runId);
+    for (const file of files) assert.deepEqual(chainProblems(readLines(file)), []);
+    assert.ok(!assessRun(runDir).problems.some((p) => p.includes(" chain: ")));
+    assert.ok(readLines(files[0]).some((e) => e.type === "job.held"));
+  });
+
+  for (const [name, index, from, to] of [
+    ["journal", 0, '"job.start"', '"job.begin"'],
+    ["receipts", 1, '"elapsedMs":0', '"elapsedMs":5'],
+  ]) {
+    it(`refuses an edited record in the ${name} and writes nothing`, async (t) => {
+      const { runId, files } = started(t);
+      rewrite(files[index], (lines) => lines.with(0, lines[0].replace(from, to)));
+      files.forEach(tear);
+      const before = files.map((file) => readFileSync(file, "utf8"));
+      await assert.rejects(executeRun(runId), /HOLD: \w+ chain:/);
+      assert.deepEqual(
+        files.map((file) => readFileSync(file, "utf8")),
+        before,
+      );
+    });
+  }
+
+  it("keeps an older run unchained", async (t) => {
+    const { runId, files } = started(t, { older: true });
+    await executeRun(runId);
+    assert.ok(files.flatMap((file) => readLines(file)).every((r) => r.hash === undefined && r.journalSeq === undefined));
   });
 });
 

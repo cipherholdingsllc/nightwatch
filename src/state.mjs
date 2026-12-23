@@ -50,8 +50,12 @@ export function readSealed(file) {
   }
 }
 
+export function appendText(file, text) {
+  writeSynced(file, text, "a");
+}
+
 export function appendLine(file, record) {
-  writeSynced(file, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`, "a");
+  appendText(file, `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
 }
 
 /** Only a torn final record is discarded; damage anywhere else holds the run. */

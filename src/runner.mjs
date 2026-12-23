@@ -8,8 +8,9 @@ import { JOB_ID, paths, POLICY_ID, runJob } from "./agents.mjs";
 import { caseSpec, seedFrom, TIMEZONES } from "./campaign.mjs";
 import { completedList, eventLetter, historyProblem, splitPasses } from "./history.mjs";
 import { assessRun, writeReport } from "./report.mjs";
+import { openRecords } from "./run-chain.mjs";
 import { eventsFile, journalFile, loadIdentity, observedMs, receiptsFile, runDirectory } from "./run-files.mjs";
-import { acquireLock, appendLine, isAlive, readLines, readSealed, root, treeHash, writeAtomic } from "./state.mjs";
+import { acquireLock, isAlive, readLines, readSealed, root, treeHash, writeAtomic } from "./state.mjs";
 import { sha256 } from "./summarize.mjs";
 
 const MAX_PAUSE_MS = 10_000;
@@ -30,7 +31,7 @@ export function createRun(runId = `night-${new Date().toISOString().replace(/\D/
   mkdirSync(path.join(root, "runs"), { recursive: true });
   mkdirSync(runDir); // fails if the run ID was used before
   mkdirSync(path.join(runDir, "state"));
-  const identity = { runId, tree: treeHash(), campaignSeed: seedFrom(runId), config, configDigest: sha256(JSON.stringify(config)), node: process.version, omega: omegaVersion(), policy: POLICY_ID, model: "none" };
+  const identity = { runId, tree: treeHash(), campaignSeed: seedFrom(runId), config, configDigest: sha256(JSON.stringify(config)), node: process.version, omega: omegaVersion(), policy: POLICY_ID, model: "none", chained: true };
   writeFileSync(path.join(runDir, "identity.json"), JSON.stringify(identity, null, 2), { flag: "wx", mode: 0o400 });
   return runId;
 }
@@ -333,20 +334,19 @@ export async function executeRun(runId, { demo = {}, log = () => {} } = {}) {
     if (problem) throw new Error(`HOLD: ${problem}; earlier evidence does not apply. Start a new run.`);
     process.env.OMEGA_HOME = path.join(runDir, "state/omega-home");
     const scratch = path.join(runDir, "state/scratch");
-    const journal = readLines(journalFile(runDir), { repair: true });
-    const receipts = readLines(receiptsFile(runDir), { repair: true });
+    const records = openRecords(runDir, identity);
+    const { journal, receipts, record } = records;
     readLines(eventsFile(runDir), { repair: true });
     const finished = closedJobs({ runDir, identity, journal, receipts });
     const lost = lostHeartbeats(finished, receipts);
     rmSync(scratch, { recursive: true, force: true });
     mkdirSync(scratch, { recursive: true });
 
-    const record = (entry) => appendLine(journalFile(runDir), entry);
     const segment = new Set(receipts.map((r) => r.segment)).size + 1;
     const before = observedMs(receipts);
     const started = process.hrtime.bigint();
     const elapsed = () => Number(process.hrtime.bigint() - started) / 1e6;
-    const receipt = (type, extra = {}) => appendLine(receiptsFile(runDir), { type, segment, elapsedMs: Math.round(elapsed()), ...extra });
+    const receipt = (type, extra = {}) => records.receipt({ type, segment, elapsedMs: Math.round(elapsed()), ...extra });
     receipt("start", { elapsedMs: 0, resumed: segment > 1, cpus: os.availableParallelism(), identity: identityDigest(identity) });
     for (const jobId of lost) receipt("heartbeat", { jobId, recovered: true });
 

@@ -2,8 +2,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { chainProblems, readLedger } from "./ledger.mjs";
+import { chainProblems, headOf, readLedger } from "./ledger.mjs";
 import { openRepairs, setAsideRepairs, shiftSummary } from "./nightlog.mjs";
+import { chainSummaries } from "./run-chain.mjs";
 import { ledgerPath } from "./run-files.mjs";
 import { eventsFile, identityDigest, identityProblems, loadIdentity, observedMs, receiptsFile, verifyRun, journalFile } from "./runner.mjs";
 import { sonarStatus } from "./sonar.mjs";
@@ -113,7 +114,7 @@ export function assessRun(runDir) {
   const stop = receipts.findLast((r) => r.type === "stop");
   const stopped = stop && receipts.at(-1) === stop;
   const total = observedMs(receipts);
-  const problems = [...identityProblems(runDir, identity), ...telemetryProblems(receipts, journal), ...historyProblems(runDir, journal), ...recoveryProblems([...journal, ...readLines(eventsFile(runDir))], receipts)];
+  const problems = [...identityProblems(runDir, identity), ...telemetryProblems(receipts, journal), ...historyProblems(runDir, journal), ...recoveryProblems([...journal, ...readLines(eventsFile(runDir))], receipts), ...chainSummaries(identity, journal, receipts)];
   const check = (bad, problem) => bad && problems.push(problem);
   check(receipts.some((r) => r.type === "start" && r.identity !== identityDigest(identity)), "run identity changed between segments");
   check(jobs.length === 0, "no jobs ran");
@@ -180,7 +181,15 @@ function targetText({ maxJobs, durationMs }) {
   return `${minutes(durationMs)} min target`;
 }
 
-function observedLines({ identity, receipts, journal, longestMs }, stop) {
+const shortHead = (records) => clean(headOf(records)).slice(0, 16);
+
+function chainLine({ identity, journal, receipts }) {
+  if (identity.chained !== true) return "- the records of this run are not chained";
+  return `- chain heads: journal ${shortHead(journal)}, receipts ${shortHead(receipts)}`;
+}
+
+function observedLines(assessed, stop) {
+  const { identity, receipts, journal, longestMs } = assessed;
   return [
     "## Observed time",
     `- first start: ${receipts[0]?.at ?? "none"}`,
@@ -188,6 +197,7 @@ function observedLines({ identity, receipts, journal, longestMs }, stop) {
     `- monotonic observed: ${minutes(observedMs(receipts))} min of ${targetText(identity.config)}`,
     `- longest single segment: ${minutes(longestMs)} min (the total adds separate segments and is not continuous execution)`,
     `- segments: ${new Set(receipts.map((r) => r.segment)).size}; missed slots: ${journal.filter((e) => e.type === "slot.missed").length}`,
+    chainLine(assessed),
     "",
   ];
 }

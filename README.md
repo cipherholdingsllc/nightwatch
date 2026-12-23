@@ -103,7 +103,7 @@ npm run publish-log -- ID            # copy the logs for an outside reader; add 
 | --- | --- |
 | Test night | `cli`, `runner`, `agents`, `worker`, `campaign`, `history`, `summarize` |
 | Repair crew | `crew`, `crew-config`, `repair-model`, `issues`, `github`, `fixer`, `workspace`, `patch-guard`, `action-gate`, `exam` |
-| Evidence | `ledger`, `graph`, `state`, `run-files`, `nightlog`, `report`, `sonar`, `publish` |
+| Evidence | `ledger`, `run-chain`, `graph`, `state`, `run-files`, `nightlog`, `report`, `sonar`, `publish` |
 | Tools | `shift`, `merge`, `leash`, `process`, `smoke`, `recovery` |
 
 For development:
@@ -118,7 +118,7 @@ npm run recovery  # kills its own disposable scheduler and checks that every job
 
 - `CLEAN` covers sampled inputs and local files only. It does not prove the absence of defects, and it says nothing about external quality gates.
 - Tirion runs with its own workspace guard and tool list and without an operating system sandbox, because it needs the login keychain.
-- Digests and the hash chain detect accidents and careless edits, not an attacker who can rewrite everything. They are not signatures.
+- The hash chains of the journal, the receipts and the repair ledger notice edits, removals, swaps and a journal cut after a receipt. They do not notice a cut of the last receipts, or somebody who rewrites everything. Digests and chains are not signatures.
 - The exam covers the summarizer, not the whole program.
 - Only small issues are tried.
 - A Scout task gets only a few attempts. If all are interrupted, the job is held.

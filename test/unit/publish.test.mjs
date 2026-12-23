@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { appendRecord } from "../../src/ledger.mjs";
 import { publishRun } from "../../src/publish.mjs";
+import { openRecords } from "../../src/run-chain.mjs";
 import { appendLine } from "../../src/state.mjs";
 import { sha256 } from "../../src/summarize.mjs";
 
@@ -41,6 +42,20 @@ test("copies only the listed files, with their checksums", (t) => {
   }
   assert.doesNotMatch(readFileSync(path.join(options.target, "night.log"), "utf8"), /^PARTIAL/);
   assert.throws(() => publishRun(options), /already exists/);
+});
+
+test("writes the chain heads of a chained run, covered by the checksums", (t) => {
+  const options = setup(t);
+  writeFileSync(path.join(options.runDir, "identity.json"), JSON.stringify({ runId: "run-1", config: { durationMs: 60_000, maxJobs: 0 }, chained: true }));
+  for (const name of ["journal.jsonl", "receipts.jsonl"]) rmSync(path.join(options.runDir, "state", name));
+  const records = openRecords(options.runDir, { chained: true });
+  records.record({ type: "job.start", jobId: "job-00000" });
+  records.receipt({ type: "stop", segment: 1, elapsedMs: 1, status: "PARTIAL" });
+  publishRun(options);
+  const read = (name) => readFileSync(path.join(options.target, name), "utf8");
+  const head = (name) => JSON.parse(read(name).trim().split("\n").at(-1)).hash;
+  assert.equal(read("HEADS"), ["journal.jsonl", "receipts.jsonl"].map((name) => `${head(name)}  ${name}\n`).join(""));
+  assert.ok(read("SHA256SUMS").includes(`${sha256(read("HEADS"))}  HEADS\n`));
 });
 
 test("adds the repair ledger when there is one", (t) => {
