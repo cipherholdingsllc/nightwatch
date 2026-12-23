@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import { dispatchTask, runChild } from "./agents.mjs";
-import { assessRun, writeReport } from "./report.mjs";
+import { insideFolder } from "./paths.mjs";
+import { redact } from "./process.mjs";
+import { assessRun, buildReport, writeReport } from "./report.mjs";
 import { createRun, DEFAULTS, executeRun, listRuns, runDirectory } from "./runner.mjs";
 import { root } from "./state.mjs";
 import { MAX_INPUT_BYTES, summarize } from "./summarize.mjs";
@@ -15,6 +17,20 @@ const USAGE = `usage:
   nightwatch report [--run ID] [--sonar export.json --revision SHA]
   nightwatch repro '<json spec from a report>'`;
 
+/** Checks and reads through one descriptor, so the file cannot change in between. */
+function readInput(file) {
+  // Without O_NONBLOCK, opening a named pipe would wait for a writer.
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile()) throw new Error("input is not a regular file");
+    if (stats.size > MAX_INPUT_BYTES) throw new Error("input exceeds size limit");
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   const { values, positionals } = parseArgs({
@@ -23,8 +39,7 @@ async function main() {
     options: Object.fromEntries(["run-id", "resume", "minutes", "interval-seconds", "run", "sonar", "revision"].map((n) => [n, { type: "string" }])),
   });
   if (command === "summarize" && positionals[0]) {
-    if (statSync(positionals[0]).size > MAX_INPUT_BYTES) throw new Error("input exceeds size limit");
-    const summary = summarize(readFileSync(positionals[0], "utf8"));
+    const summary = summarize(readInput(insideFolder(process.cwd(), positionals[0])));
     console.log(JSON.stringify(summary, null, 2));
     process.exitCode = summary.status !== "ok" ? 2 : summary.counts.fail > 0 ? 1 : 0;
   } else if (command === "night") {
@@ -38,10 +53,14 @@ async function main() {
     console.log(`${result.status}; local quality ${result.quality}; report: ${path.relative(root, result.report)}`);
     if (result.status !== "COMPLETE" || result.quality !== "CLEAN") process.exitCode = 1;
   } else if (command === "report") {
+    const sonarFile = values.sonar ? insideFolder(process.cwd(), values.sonar) : undefined;
     const runId = values.run ?? listRuns().sort((a, b) => statSync(runDirectory(a)).birthtimeMs - statSync(runDirectory(b)).birthtimeMs).at(-1);
     if (!runId) throw new Error("no runs found");
-    const file = writeReport(runDirectory(runId), { sonarFile: values.sonar, revision: values.revision });
-    console.log(readFileSync(file, "utf8"));
+    const options = { sonarFile, revision: values.revision };
+    const text = buildReport(runDirectory(runId), options);
+    writeReport(runDirectory(runId), options, text);
+    // The whole report is printed, so redact's usual length limit is lifted.
+    console.log(redact(text, { limit: Infinity }));
     if (assessRun(runDirectory(runId)).quality !== "CLEAN") process.exitCode = 1;
   } else if (command === "repro" && positionals[0]) {
     const spec = JSON.parse(positionals[0]);

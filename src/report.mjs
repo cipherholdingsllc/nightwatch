@@ -359,8 +359,8 @@ export function buildReport(runDir, { sonarFile, revision } = {}) {
   ].join("\n");
 }
 
-export function writeReport(runDir, options) {
+export function writeReport(runDir, options, text = buildReport(runDir, options)) {
   const file = path.join(runDir, "public/report.md");
-  writeAtomic(file, buildReport(runDir, options));
+  writeAtomic(file, text);
   return file;
 }

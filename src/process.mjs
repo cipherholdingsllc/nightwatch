@@ -28,7 +28,7 @@ export function cleanEnv(extra = {}, source = process.env) {
 
 export const hasCredential = (text) => CREDENTIALS.some((pattern) => String(text).search(pattern) >= 0);
 
-export function redact(text, { root } = {}) {
+export function redact(text, { root, limit = MAX_TEXT } = {}) {
   let clean = String(text);
   for (const pattern of CREDENTIALS) clean = clean.replaceAll(pattern, "<credential>");
   // The root usually lies inside the home directory, so it is replaced first.
@@ -36,7 +36,7 @@ export function redact(text, { root } = {}) {
   for (const [directory, placeholder] of places) {
     if (directory?.length > 1) clean = clean.replaceAll(directory, placeholder);
   }
-  return clean.slice(0, MAX_TEXT);
+  return clean.slice(0, limit);
 }
 
 /** Signals a detached child together with everything it started. */
