@@ -75,12 +75,15 @@ function readDiagnostics(lines, start, problems) {
       continue;
     }
     block = undefined;
-    const pair = /^\s*([\w-]+):\s*(.*)$/.exec(line);
-    if (!pair || depth !== indent) continue;
-    if (/^[|>]-?$/.test(pair[2])) {
-      block = pair[1];
+    // The value is cut off in code: `\s*(.*)` in one pattern can backtrack quadratically.
+    const key = /^\s*([\w-]+):/.exec(line);
+    if (!key || depth !== indent) continue;
+    const value = line.slice(key[0].length).trimStart();
+    if (/[\r\u2028\u2029]/.test(value)) continue;
+    if (/^[|>]-?$/.test(value)) {
+      block = key[1];
       data[block] = [];
-    } else data[pair[1]] = unquote(pair[2]);
+    } else data[key[1]] = unquote(value);
   }
   problems.push("unterminated diagnostic block");
   return { next: lines.length, data };
